@@ -84,7 +84,7 @@ The command asks in this order:
 2. metadata association and, when required, confirmation of a historical recorded path;
 3. profile: **Complete export**, **Readable export** or **Source snapshots**;
 4. format: **Standard formats only**, **Add DOCX**, **Add PDF** or **Add DOCX and PDF**;
-5. output folder;
+5. base folder for a new dated export subfolder;
 6. export.
 
 **Current Workspace** compares the open local workspace with stored `cwd` metadata by exact lexical path identity. It does not inspect arbitrary workspace files and does not fall back to fuzzy project matching. **Project from Codex history…** lists the recorded metadata paths even if the old folder no longer exists.

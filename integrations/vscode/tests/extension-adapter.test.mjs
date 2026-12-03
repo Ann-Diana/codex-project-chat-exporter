@@ -199,7 +199,7 @@ const extensionPackage = JSON.parse(await fsp.readFile(path.resolve(path.dirname
   ]);
   assert.equal("codexProjectChatExporter.includeOriginalJsonl" in extensionPackage.contributes.configuration.properties, false);
   assert.equal("codexProjectChatExporter.exportProfile" in extensionPackage.contributes.configuration.properties, false);
-  assert.equal(extensionPackage.version, "0.2.2", "the Marketplace candidate must install as a distinguishable extension version");
+  assert.equal(extensionPackage.version, "0.2.29", "the Marketplace candidate must install as a distinguishable extension version");
   assert.equal(extensionPackage.contributes.configuration.properties["codexProjectChatExporter.diagnosticOutput"].default, false);
   assert.equal(extensionPackage.contributes.configuration.properties["codexProjectChatExporter.outputDirectory"].scope, "machine");
   assert.equal(extensionPackage.contributes.configuration.properties["codexProjectChatExporter.codexHome"].scope, "machine");
@@ -232,14 +232,14 @@ const extensionPackage = JSON.parse(await fsp.readFile(path.resolve(path.dirname
 {
   const buildTemp = await fsp.realpath(await fsp.mkdtemp(path.join(os.tmpdir(), "codex-vsix-build-success-")));
   const distDir = path.join(buildTemp, "dist");
-  const currentCandidate = path.join(distDir, "codex-project-chat-exporter-vscode-0.2.2.vsix");
+  const currentCandidate = path.join(distDir, "codex-project-chat-exporter-vscode-0.2.29.vsix");
   await fsp.mkdir(distDir, { recursive: true });
   await fsp.writeFile(currentCandidate, "previous candidate", "utf8");
   const result = await buildVsix({
     distDir,
     archiveWriter: async ({ archivePath }) => fsp.writeFile(archivePath, "synthetic VSIX", "utf8"),
   });
-  assert.equal(path.basename(result.vsixPath), "codex-project-chat-exporter-vscode-0.2.2.vsix");
+  assert.equal(path.basename(result.vsixPath), "codex-project-chat-exporter-vscode-0.2.29.vsix");
   assert.equal(await fsp.readFile(result.vsixPath, "utf8"), "synthetic VSIX", "the exact canonical candidate may be replaced in a controlled publication step");
   assert.equal((await fsp.stat(result.vsixPath)).isFile(), true);
   assert.equal(await fsp.stat(result.stage).then(() => true, () => false), false, "successful builds must remove their stage directory");
@@ -407,7 +407,7 @@ const extensionPackage = JSON.parse(await fsp.readFile(path.resolve(path.dirname
   assert.match(infoMessage.message, /2 sessions across 1 project/);
   assert.match(infoMessage.message, new RegExp(outputDirectory.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")));
   assert.deepEqual(infoMessage.actions, ["Open HTML Index", "Open Export Folder"]);
-  assert.equal(fake.openDialogs[0].title, "Choose Codex export output folder");
+  assert.equal(fake.openDialogs[0].title, "Choose a base folder for a new Codex export subfolder");
   assert.equal(fake.progressCalls[0].title, "Exporting Codex sessions");
   assert.equal(fake.progressCalls[0].cancellable, true);
   assert.ok(fake.output.includes(`Output directory: ${outputDirectory}`));
@@ -1153,9 +1153,9 @@ const extensionPackage = JSON.parse(await fsp.readFile(path.resolve(path.dirname
   const stableSessionMetadata = ({ raw_verified_at, ...session }) => session;
   assert.deepEqual(adapterManifest.sessions.map(stableSessionMetadata), directManifest.sessions.map(stableSessionMetadata), "VS Code delegation and direct shared-core use must produce identical stable session metadata");
   for (const session of directManifest.sessions) {
-    assert.equal(await fsp.readFile(path.join(adapterOutput, session.markdown_file), "utf8"), await fsp.readFile(path.join(directOutput, session.markdown_file), "utf8"));
-    assert.deepEqual(await fsp.readFile(path.join(adapterOutput, session.raw_export_file)), await fsp.readFile(path.join(directOutput, session.raw_export_file)));
-    assert.deepEqual(await fsp.readFile(path.join(adapterOutput, session.docx_file)), await fsp.readFile(path.join(directOutput, session.docx_file)), "VS Code and direct shared-core DOCX bytes must match");
+    assert.equal(await fsp.readFile(path.join(adapterResult.outputDirectory, session.markdown_file), "utf8"), await fsp.readFile(path.join(directOutput, session.markdown_file), "utf8"));
+    assert.deepEqual(await fsp.readFile(path.join(adapterResult.outputDirectory, session.raw_export_file)), await fsp.readFile(path.join(directOutput, session.raw_export_file)));
+    assert.deepEqual(await fsp.readFile(path.join(adapterResult.outputDirectory, session.docx_file)), await fsp.readFile(path.join(directOutput, session.docx_file)), "VS Code and direct shared-core DOCX bytes must match");
   }
 
   const directPdfResult = await realExporter.exportArchive({ codexHome: realCodexHome, scope: "all", outputDirectory: directPdfOutput, pathStyle: "readable", documentFormats: ["pdf"] });
@@ -1168,7 +1168,7 @@ const extensionPackage = JSON.parse(await fsp.readFile(path.resolve(path.dirname
   const adapterPdfManifest = JSON.parse(await fsp.readFile(adapterPdfResult.manifestPath, "utf8"));
   assert.deepEqual(adapterPdfManifest.sessions.map(stableSessionMetadata), directPdfManifest.sessions.map(stableSessionMetadata), "VS Code and direct shared-core PDF metadata must match");
   for (const session of directPdfManifest.sessions) {
-    assert.deepEqual(await fsp.readFile(path.join(adapterPdfOutput, session.pdf_file)), await fsp.readFile(path.join(directPdfOutput, session.pdf_file)), "VS Code and direct shared-core PDF bytes must match");
+    assert.deepEqual(await fsp.readFile(path.join(adapterPdfResult.outputDirectory, session.pdf_file)), await fsp.readFile(path.join(directPdfOutput, session.pdf_file)), "VS Code and direct shared-core PDF bytes must match");
   }
 
   if (process.platform === "win32") {
@@ -1385,6 +1385,7 @@ for (const [sessionCount, sessionLabel] of [[1, "1 session"], [3, "3 sessions"]]
     return items[0];
   } });
   const adapter = createExtensionAdapterCore(fake.vscode, { loadExporter: async () => ({
+    ...await import("../../../bin/export-codex-project-chats.mjs"),
     recordedPathIdentity: (value) => value,
     async readSessionDiscoveryMeta(file) {
       metadataReads.push(file);
@@ -1487,10 +1488,61 @@ for (const [sessionCount, sessionLabel] of [[1, "1 session"], [3, "3 sessions"]]
   await historyExportAdapter.activate(createContext(temp));
   const historyExportResult = await historyExportAdapter.exportFromQuickPick(createContext(temp));
   assert.equal(historyExportResult.exportedProjectCount, 1, "VS Code historical selection must preserve one canonical project group");
-  const historyExportManifest = JSON.parse(await fsp.readFile(path.join(historyExportOutput, "manifest.json"), "utf8"));
+  const historyExportManifest = JSON.parse(await fsp.readFile(historyExportResult.manifestPath, "utf8"));
   assert.deepEqual(new Set(historyExportManifest.sessions.map((session) => session.project)), new Set(historicalVariants));
   assert.equal(new Set(historyExportManifest.sessions.map((session) => session.markdown_file.replaceAll("\\", "/").split("/")[1])).size, 1);
   assert.ok(historyExportFake.messages.some((message) => message.type === "info" && message.message.startsWith("Exported 2 sessions across 1 project to ")));
+}
+
+{
+  const core = await import("../../../bin/export-codex-project-chats.mjs");
+  const codexHome = path.join(temp, "two-segment-recorded");
+  const sessions = path.join(codexHome, "sessions");
+  await fsp.mkdir(sessions, { recursive: true });
+  const stable = "11111111-1111-7111-8111-111111111111";
+  const terminal = "22222222-2222-7222-8222-222222222222";
+  const timestamp = "2026-11-01T10:00:00Z";
+  function segment(base, ordinal, size, message) {
+    const meta = { type: "session_meta", ordinal, timestamp, payload: { id: stable, cwd: oneWorkspace, timestamp, history_mode: "paginated", ...base } };
+    const assistant = { type: "response_item", ordinal: ordinal + 1, timestamp, payload: { type: "message", role: "assistant", content: [{ type: "output_text", text: message }] } };
+    const records = JSON.stringify(meta) + "\n" + JSON.stringify(assistant);
+    return records + " ".repeat(size - Buffer.byteLength(records) - 1) + "\n";
+  }
+  const parent = segment({}, 0, 1600, "FIRST_SEGMENT");
+  const child = segment({ history_base: { thread_id: stable, end_ordinal_exclusive: 2, end_byte_offset: 1600 } }, 2, 800, "SECOND_SEGMENT");
+  const first = path.join(sessions, "rollout-2026-11-01T10-00-00-" + stable + ".jsonl");
+  const second = path.join(sessions, "rollout-2026-11-01T11-00-00-" + stable + "_" + terminal + ".jsonl");
+  await fsp.writeFile(first, parent);
+  await fsp.writeFile(second, child);
+  for (const mode of ["recorded-project", "project", "changed-parent"]) {
+    const outputDirectory = path.join(temp, "two-segment-" + mode);
+    const fake = createFakeVscode({ workspaceFolders: [folder(oneWorkspace)], config: { codexHome, outputDirectory },
+      quickPickSelector(items, options) {
+        if (options.placeHolder === "Choose what to export") return items.find(item => item.scope === (mode === "project" ? "project" : "recorded-project"));
+        if (options.placeHolder === "Choose an export profile") {
+          if (mode === "changed-parent") fs.writeFileSync(first, parent.replace("FIRST_SEGMENT", "OTHER_SEGMENT"));
+          return items.find(item => item.profile === "complete");
+        }
+        return items[0];
+      },
+    });
+    const adapter = createExtensionAdapterCore(fake.vscode, { loadExporter: async () => core });
+    const context = createContext(temp);
+    await adapter.activate(context);
+    if (mode === "changed-parent") {
+      await assert.rejects(() => adapter.exportFromQuickPick(context), { code: "RECORDED_PROJECT_INVENTORY_CHANGED" });
+      assert.equal(fs.existsSync(path.join(outputDirectory, "manifest.json")), false);
+      continue;
+    }
+    const result = await adapter.exportFromQuickPick(context);
+    assert.equal(result.exportedSessionCount, 1);
+    const manifest = JSON.parse(await fsp.readFile(result.manifestPath, "utf8"));
+    const row = manifest.sessions[0];
+    assert.equal(row.source_original_filename, path.basename(second));
+    assert.equal(await fsp.readFile(path.join(result.outputDirectory, row.raw_export_file), "utf8"), child);
+    const transcript = await fsp.readFile(path.join(result.outputDirectory, row.markdown_file), "utf8");
+    assert.ok(transcript.indexOf("FIRST_SEGMENT") >= 0 && transcript.indexOf("SECOND_SEGMENT") > transcript.indexOf("FIRST_SEGMENT"));
+  }
 }
 
 {
@@ -1551,8 +1603,8 @@ async function waitFor(predicate, label) {
   }
 }
 function collision() { return Object.assign(new Error("synthetic collision"), { code: "EXPORT_DESTINATION_COLLISION" }); }
-const chooseFolder = "Anderen Ordner wählen…";
-const inspectFolder = "Ordner öffnen";
+const chooseFolder = "Choose Another Folder…";
+const inspectFolder = "Open Folder";
 
 {
   const fake = createFakeVscode({ config: { outputDirectory } });
@@ -1596,7 +1648,7 @@ for (const outcome of ["dismiss", "cancel", "remote", "relative", "network", "di
   const saved = [...context.globalState.values];
   assert.equal(await adapter.exportAllSessions(context), undefined);
   const notification = fake.messages.find(message => message.type === "error");
-  assert.ok(notification.message.includes("Es wurde nichts überschrieben"));
+  assert.equal(notification.message, "A file conflict stopped the export. Choose a base folder to start again in a new export subfolder.");
   assert.deepEqual(notification.actions, [chooseFolder, inspectFolder]);
   assert.deepEqual([...context.globalState.values], saved);
   if (outcome === "notification-error") {
@@ -1611,7 +1663,7 @@ for (const outcome of ["dismiss", "cancel", "remote", "relative", "network", "di
     // Opening a collision is inspection, including when an incomplete marker exists.
     await fsp.writeFile(path.join(target, "EXPORT_INCOMPLETE.txt"), "incomplete");
     action.resolve(inspectFolder);
-    await waitFor(() => fake.opened.length || fake.messages.some(m => m.message.includes("nicht mehr sicher")), outcome);
+    await waitFor(() => fake.opened.length || fake.messages.some(m => m.message.includes("identity could no longer be verified")), outcome);
     assert.deepEqual(fake.opened, outcome === "open" ? [target] : []);
     await fsp.unlink(path.join(target, "EXPORT_INCOMPLETE.txt"));
   } else {
@@ -1687,6 +1739,11 @@ for (const outcome of ["dismiss", "cancel", "remote", "relative", "network", "di
   assert.notDeepEqual([...context.globalState.values], successfulState);
 }
 
+function completedChild(context, base) {
+  const directory = context.globalState.get(STATE_LAST_SUCCESS)?.outputDirectory;
+  return directory && path.dirname(directory) === base && path.basename(directory).startsWith("Codex-Export_") ? directory : null;
+}
+
 // UX-01: first collision with empty state, using the registered command and real
 // core. Selected output folders must never become automatic future destinations.
 for (const destinationMode of ["empty", "configured"]) {
@@ -1706,11 +1763,12 @@ for (const destinationMode of ["empty", "configured"]) {
   // A was created outside this adapter; there must be no previous adapter state.
   await core.exportArchive({ scope: "all", codexHome, outputDirectory: originalTarget, exportProfile: "complete" });
   const manifestBefore = await fsp.readFile(path.join(originalTarget, "manifest.json"));
+  const occupied = path.join(originalTarget, "manifest.json");
   const action = deferred();
-  const destinations = destinationMode === "empty" ? [originalTarget, retryTarget, nextTarget, originalTarget, undefined, nextTarget] : [retryTarget];
+  const destinations = destinationMode === "empty" ? [occupied, retryTarget, originalTarget, originalTarget, undefined, nextTarget] : [retryTarget];
   const calls = [];
   const fake = createFakeVscode({
-    config: { codexHome, outputDirectory: destinationMode === "configured" ? originalTarget : "" },
+    config: { codexHome, outputDirectory: destinationMode === "configured" ? occupied : "" },
     openDialogSelector: () => { const target = destinations.shift(); return target ? [{ scheme: "file", fsPath: target }] : []; },
     errorMessageHandler: (_message, actions) => actions.includes(chooseFolder) ? action.promise : undefined,
     quickPickSelector: items => items.find(item => item.scope === "all" || item.profile === "readable" || item.documentFormats?.length === 2),
@@ -1721,79 +1779,127 @@ for (const destinationMode of ["empty", "configured"]) {
   const updates = [];
   const update = context.globalState.update;
   context.globalState.update = async (key, value) => { updates.push({ key, value }); return update(key, value); };
-  const adapter = createExtensionAdapter(fake.vscode, { loadExporter: async () => ({ ...core, async exportArchive(options) {
-    calls.push(options);
-    return core.exportArchive(options);
-  } }) });
+  let inventoryReads = 0;
+  const adapter = createExtensionAdapterCore(fake.vscode, { loadExporter: async () => ({ ...core,
+    async readSessionDiscoveryMeta(...args) {
+      inventoryReads++;
+      return core.readSessionDiscoveryMeta(...args);
+    },
+    async exportArchive(options) {
+      calls.push(options);
+      return core.exportArchive(options);
+    },
+  }) });
   await adapter.activate(context);
   const run = () => fake.registered.get(COMMANDS.exportMenu)();
   await run();
-  assert.equal(calls.length, 1);
+  const earlyRejection = destinationMode === "configured";
+  assert.equal(calls.length, earlyRejection ? 0 : 1);
+  if (earlyRejection) assert.equal(inventoryReads, 0, "configured files must be rejected before project inventory reads");
   assert.deepEqual([...context.globalState.values], [], "first collision must not save any destination");
   assert.deepEqual(updates, []);
-  assert.ok(fake.messages.some(message => message.actions?.includes(chooseFolder)));
+  const baseError = fake.messages.find(message => message.actions?.includes(chooseFolder));
+  assert.equal(baseError.message, "An export folder cannot be created at the selected base path. Choose another base folder.");
+  assert.deepEqual(baseError.actions, [chooseFolder]);
   const pickerCount = fake.openDialogs.length;
   const selectionCount = fake.quickPicks.length;
   action.resolve(chooseFolder);
-  await waitFor(() => context.globalState.get(STATE_LAST_SUCCESS)?.htmlIndexPath === path.join(retryTarget, "index.html"), "first collision retry success");
+  await waitFor(() => completedChild(context, retryTarget), "first collision retry success");
   await new Promise(resolve => setImmediate(resolve));
-  assert.equal(calls.length, 2);
-  assert.equal(fake.quickPicks.length, selectionCount, "retry preserves the configured scope/profile/formats");
+  assert.equal(calls.length, earlyRejection ? 1 : 2);
+  assert.ok(inventoryReads > 0, "inventory reads are observable once a usable base is selected");
   assert.equal(fake.openDialogs.length, pickerCount + 1);
-  for (const key of ["scope", "exportProfile", "documentFormats", "codexHome", "includeTools", "pathStyle"]) assert.deepEqual(calls[1][key], calls[0][key], key);
-  assert.notEqual(calls[1].abortSignal, calls[0].abortSignal);
+  if (earlyRejection) {
+    assert.equal(selectionCount, 1, "only the scope menu precedes validation of a configured base");
+    assert.equal(calls[0].scope, "all");
+  } else {
+    assert.equal(fake.quickPicks.length, selectionCount, "retry preserves the chosen scope/profile/formats");
+    for (const key of ["scope", "exportProfile", "documentFormats", "codexHome", "includeTools", "pathStyle"]) assert.deepEqual(calls[1][key], calls[0][key], key);
+    assert.notEqual(calls[1].abortSignal, calls[0].abortSignal);
+  }
   assert.equal(await adapter.openLatestArchive(context), true);
   assert.equal(await adapter.openExportFolder(context), true);
-  assert.deepEqual(fake.opened, [path.join(retryTarget, "index.html"), retryTarget]);
+  const retryChild = completedChild(context, retryTarget);
+  assert.deepEqual(fake.opened, [path.join(retryChild, "index.html"), retryChild]);
+  assert.ok(fake.messages.some(entry => entry.message.endsWith(" to " + retryChild + ".")));
 
-  if (destinationMode === "empty") {
-    await run();
-    assert.equal(fake.openDialogs.length, pickerCount + 2, "next normal export must ask for a folder again");
-    assert.equal(calls.at(-1).outputDirectory, nextTarget);
-  }
-  const saved = [...context.globalState.values];
-  const updatesBeforeFailure = updates.length;
-  // Selecting/configuring A again must still refuse the incomplete generation.
-  const markerBefore = await fsp.readFile(path.join(originalTarget, "EXPORT_INCOMPLETE.txt"));
-  await assert.rejects(run, { code: "INCOMPLETE_EXPORT_EXISTS" });
-  assert.deepEqual([...context.globalState.values], saved);
-  assert.equal(updates.length, updatesBeforeFailure);
+  if (destinationMode === "configured") fake.config.set("outputDirectory", originalTarget);
+  const first = await run();
+  const second = await run();
+  assert.equal(path.dirname(first.outputDirectory), originalTarget);
+  assert.equal(path.dirname(second.outputDirectory), originalTarget);
+  assert.notEqual(first.outputDirectory, second.outputDirectory);
+  assert.equal(completedChild(context, originalTarget), second.outputDirectory);
+  assert.ok(fs.existsSync(first.manifestPath));
   assert.deepEqual(await fsp.readFile(path.join(originalTarget, "manifest.json")), manifestBefore);
-  assert.deepEqual(await fsp.readFile(path.join(originalTarget, "EXPORT_INCOMPLETE.txt")), markerBefore);
-  const dialogsBeforeNext = fake.openDialogs.length;
   if (destinationMode === "empty") {
-    assert.equal(await run(), undefined, "cancelling the next normal picker starts no export");
-    assert.equal(fake.openDialogs.length, dialogsBeforeNext + 1);
+    const saved = structuredClone([...context.globalState.values]);
+    assert.equal(await run(), undefined);
     assert.deepEqual([...context.globalState.values], saved);
-    assert.equal(updates.length, updatesBeforeFailure);
-    await run();
-    assert.equal(fake.openDialogs.length, dialogsBeforeNext + 2, "picker cancellation releases the runtime lock");
-    assert.equal(calls.at(-1).outputDirectory, nextTarget);
+    assert.equal(path.dirname((await run()).outputDirectory), nextTarget);
   } else {
-    await assert.rejects(run, { code: "INCOMPLETE_EXPORT_EXISTS" });
-    assert.equal(fake.openDialogs.length, dialogsBeforeNext, "configured target remains authoritative");
-    assert.equal(calls.at(-1).outputDirectory, originalTarget, "failed configured run releases the runtime lock");
-    assert.deepEqual([...context.globalState.values], saved);
+    fake.config.set("outputDirectory", occupied);
   }
-  assert.deepEqual(Buffer.from(JSON.stringify([...fake.config])), configBytes, "settings remain byte-identical");
-  const successKeys = [STATE_LAST_SUCCESS];
-  assert.deepEqual([...context.globalState.values.keys()].sort(), [...successKeys].sort(), "only last-success records may be stored");
-  assert.ok(updates.every(({ key }) => successKeys.includes(key)), "no automatic destination preference may ever be written");
-  for (const { value } of updates) {
-    assert.notEqual(value, originalTarget);
-    assert.notEqual(value?.path, originalTarget);
-    assert.notEqual(value?.canonicalPath, originalTarget);
-  }
+  assert.deepEqual(Buffer.from(JSON.stringify([...fake.config])), configBytes);
+  assert.ok(updates.every(({ key }) => key === STATE_LAST_SUCCESS));
   assert.deepEqual([...context.workspaceState.values], []);
   assert.deepEqual(await fsp.readFile(source), sourceBytes);
   assert.equal(fs.existsSync(path.join(originalTarget, ".codex-export.lock")), false);
   assert.equal(fs.existsSync(path.join(retryTarget, ".codex-export.lock")), false);
   assert.equal(fs.existsSync(path.join(retryTarget, "EXPORT_INCOMPLETE.txt")), false);
-  const manifest = JSON.parse(await fsp.readFile(path.join(retryTarget, "manifest.json"), "utf8"));
+  const manifest = JSON.parse(await fsp.readFile(path.join(retryChild, "manifest.json"), "utf8"));
   assert.equal(manifest.export_profile, "readable");
   assert.equal(manifest.formats.docx, true);
   assert.equal(manifest.formats.pdf, true);
   console.log(`UX-01 real-core ${destinationMode}: PASS`);
+}
+
+// Exercise a real conflict inside a freshly claimed child and the confirmation
+// boundary again on All Sessions, including a change during the retry dialog.
+for (const actionName of ["inspect", "retry", "change"]) {
+  const core = await import("../../../bin/export-codex-project-chats.mjs");
+  const base = path.join(temp, "child-conflict-" + actionName);
+  const alternate = path.join(temp, "child-conflict-alt-" + actionName);
+  const home = path.join(temp, "child-conflict-home-" + actionName);
+  await fsp.mkdir(path.join(home, "sessions"), { recursive: true });
+  const source = path.join(home, "sessions", "sample.jsonl");
+  const input = JSON.stringify({ type: "session_meta", payload: { id: "test-original", cwd: oneWorkspace } }) + "\n";
+  await fsp.writeFile(source, input);
+  let attempted;
+  const action = deferred();
+  const fake = createFakeVscode({ config: { codexHome: home, outputDirectory: base }, errorMessageHandler: () => action.promise,
+    openDialogResult: [{ scheme: "file", fsPath: alternate }] });
+  const context = createContext(temp);
+  const adapter = createExtensionAdapterCore(fake.vscode, { loadExporter: async () => ({ ...core,
+    exportArchive(options) {
+      if (attempted) return core.exportArchive(options);
+      return core.exportArchive({ ...options, _assetStoreOptions: { preflightIo: { async rmdir(probe) {
+        await fsp.rmdir(probe);
+        attempted = path.dirname(probe);
+        await fsp.writeFile(path.join(attempted, "index.html"), "foreign", { flag: "wx" });
+      } } } });
+    },
+  }) });
+  await adapter.activate(context);
+  await adapter.exportAllSessions(context, "readable");
+  assert.equal(path.dirname(attempted), base);
+  assert.equal(context.globalState.values.size, 0);
+  if (actionName === "change") await fsp.writeFile(source, input.replace("test-original", "test-modified"));
+  action.resolve(actionName === "inspect" ? inspectFolder : chooseFolder);
+  if (actionName === "inspect") {
+    await waitFor(() => fake.opened.length, "inspect actual failed child");
+    assert.deepEqual(fake.opened, [attempted]);
+  } else if (actionName === "retry") {
+    await waitFor(() => completedChild(context, alternate), "all-sessions retry child");
+    assert.ok(await adapter.openLatestArchive(context));
+    assert.equal(fake.opened.at(-1), path.join(completedChild(context, alternate), "index.html"));
+  } else {
+    await waitFor(() => fake.output.some(line => line.includes("RECORDED_PROJECT_INVENTORY_CHANGED")), "reject changed all-sessions inventory");
+    assert.equal(fs.existsSync(alternate), false);
+    assert.equal(context.globalState.values.size, 0);
+  }
+  assert.equal(await fsp.readFile(path.join(attempted, "index.html"), "utf8"), "foreign");
+  assert.deepEqual(await fsp.readdir(attempted), ["index.html"]);
 }
 
 for (const failure of ["cancelled", "core-error", "invalid-result", "status-error", "second-collision"]) {
@@ -2016,7 +2122,7 @@ for (const mutation of ["swap-id", "workspace-swap", "swap-path", "replace-file"
     async exportArchive(options) {
       if (synthetic) return exporter.exportArchive(options);
       calls.push(options);
-      return core.exportArchive(options);
+      return core.exportArchive(calls.length === 1 ? withChildConflict(options) : options);
     },
   }) });
   await adapter.activate(context);
@@ -2033,7 +2139,7 @@ for (const mutation of ["swap-id", "workspace-swap", "swap-path", "replace-file"
     assert.equal(project.sessionCount, 2);
     assert.equal(Object.hasOwn(project, "sessionInventory"), false, "display inventory is not a security binding");
   }
-  const marker = await fsp.readFile(path.join(original, "EXPORT_INCOMPLETE.txt"));
+  assert.equal(fs.existsSync(path.join(original, "EXPORT_INCOMPLETE.txt")), false);
   const picks = fake.quickPicks.length;
   if (mutation === "swap-id" || mutation === "workspace-swap") {
     assert.equal(recordBytes("a").length, recordBytes("c").length, "replacement preserves byte totals");
@@ -2066,7 +2172,7 @@ for (const mutation of ["swap-id", "workspace-swap", "swap-path", "replace-file"
   action.resolve(chooseFolder);
   const allowed = mutation === "stable" || mutation === "reorder";
   const expectedFailure = mutation === "discovery-cancel" ? "Export cancelled." : mutation === "discovery-error" ? "RECORDED_PROJECT_INVENTORY_UNVERIFIABLE" : "RECORDED_PROJECT_INVENTORY_CHANGED";
-  await waitFor(() => allowed ? context.globalState.get(STATE_LAST_SUCCESS)?.outputDirectory === retry
+  await waitFor(() => allowed ? completedChild(context, retry)
     : fake.output.some(line => line.includes(expectedFailure)), `bound retry ${mutation}`);
   await new Promise(resolve => setImmediate(resolve));
   assert.ok(discoveryHomes.length > 0, "retry rediscovers before core export");
@@ -2075,7 +2181,7 @@ for (const mutation of ["swap-id", "workspace-swap", "swap-path", "replace-file"
   if (allowed) {
     assert.equal(calls.length, 2);
     for (const key of ["scope", "exportProfile", "documentFormats", "codexHome", "onSelectRecordedProject"]) assert.deepEqual(calls[1][key], calls[0][key]);
-    const manifest = JSON.parse(await fsp.readFile(path.join(retry, "manifest.json"), "utf8"));
+    const manifest = JSON.parse(await fsp.readFile(path.join(completedChild(context, retry), "manifest.json"), "utf8"));
     assert.equal(manifest.sessions.length, 2);
     assert.equal(await adapter.openLatestArchive(context), true);
   } else {
@@ -2087,12 +2193,20 @@ for (const mutation of ["swap-id", "workspace-swap", "swap-path", "replace-file"
     assert.equal(fake.opened.at(-1), path.join(prior, "index.html"));
   }
   assert.deepEqual(await fsp.readFile(path.join(original, "manifest.json")), sentinel);
-  assert.deepEqual(await fsp.readFile(path.join(original, "EXPORT_INCOMPLETE.txt")), marker);
+  assert.equal(fs.existsSync(path.join(original, "EXPORT_INCOMPLETE.txt")), false);
   assert.equal(fs.existsSync(path.join(original, ".codex-export.lock")), false);
   synthetic = true;
   fake.config.set("outputDirectory", next);
   assert.equal((await adapter.exportAllSessions(context)).outputDirectory, next, "all inventory paths release the adapter lock");
   console.log(`Security inventory ${mutation}: PASS`);
+}
+
+// A real conflict after confirmation exercises the strict full-content retry binding.
+function withChildConflict(options) {
+  return { ...options, _assetStoreOptions: { preflightIo: { async rmdir(probe) {
+    await fsp.rmdir(probe);
+    await fsp.writeFile(path.join(path.dirname(probe), "index.html"), "existing file", { flag: "wx" });
+  } } } };
 }
 
 // R1: the independent audit's 12 continuation variants plus shadows, aliases,
@@ -2225,7 +2339,7 @@ for (const test of physicalCases) {
     async exportArchive(options) {
       if (synthetic) return exporter.exportArchive(options);
       calls.push(options);
-      return bindingCore.exportArchive(options);
+      return bindingCore.exportArchive(calls.length === 1 ? withChildConflict(options) : options);
     },
   }) });
   await adapter.activate(context);
@@ -2254,7 +2368,7 @@ for (const test of physicalCases) {
   action.resolve(chooseFolder);
   const allowed = mutation === "stable" || mutation === "reorder";
   const status = mutation === "unknown-added" ? "RECORDED_PROJECT_INVENTORY_UNVERIFIABLE" : "RECORDED_PROJECT_INVENTORY_CHANGED";
-  await waitFor(() => allowed ? context.globalState.get(STATE_LAST_SUCCESS)?.outputDirectory === retry : fake.output.some(line => line.includes(status)), label);
+  await waitFor(() => allowed ? completedChild(context, retry) : fake.output.some(line => line.includes(status)), label);
   await new Promise(resolve => setImmediate(resolve));
   assert.equal(tracker.active.size, 0, "retry closes handles");
   if (mutation !== "unknown-added") assert.ok(tracker.opened.includes(parent));
@@ -2262,9 +2376,9 @@ for (const test of physicalCases) {
     assert.equal(calls.length, 2);
     assert.ok(tracker.opened.includes(child));
     for (const key of ["scope", "codexHome", "exportProfile", "documentFormats", "onSelectRecordedProject"]) assert.deepEqual(calls[1][key], calls[0][key]);
-    const manifest = JSON.parse(await fsp.readFile(path.join(retry, "manifest.json"), "utf8"));
+    const manifest = JSON.parse(await fsp.readFile(path.join(completedChild(context, retry), "manifest.json"), "utf8"));
     assert.equal(manifest.sessions.length, 1);
-    if (kind === "chain") assert.ok((await fsp.readFile(path.join(retry, manifest.sessions[0].markdown_file), "utf8")).includes("ADDED_CHILD_CONTENT"));
+    if (kind === "chain") assert.ok((await fsp.readFile(path.join(completedChild(context, retry), manifest.sessions[0].markdown_file), "utf8")).includes("ADDED_CHILD_CONTENT"));
   } else {
     assert.equal(calls.length, 1, "reject before retry core");
     assert.equal(fs.existsSync(retry), false);
@@ -2631,6 +2745,26 @@ for (const scheme of ["vscode-remote", "untitled", "https", "File", undefined]) 
   assert.equal(calls, 1, "invalid URI must release the runtime lock");
   assert.equal(context.globalState.get(STATE_LAST_SUCCESS).outputDirectory, valid);
   console.log(`Security normal picker ${scheme ?? "missing"}: PASS`);
+}
+
+for (const allow of [false, true]) {
+  const project = path.join(temp, "additional-project");
+  const fake = createFakeVscode({ workspaceFolders: [folder(oneWorkspace)], openDialogResult: [{ scheme: "file", fsPath: outputDirectory }],
+    warningSelector(message, actions) {
+      assert.ok(message.includes(project));
+      assert.deepEqual(actions, [{ modal: true }, "Include Referenced History"]);
+      return allow ? actions[1] : undefined;
+    },
+  });
+  let confirmed;
+  const adapter = createExtensionAdapter(fake.vscode, { loadExporter: async () => ({ ...exporter, async exportArchive(options) {
+    confirmed = await options.onConfirmHistoryProject(project);
+    throw Object.assign(new Error("Fixture complete"), { code: "EXPORT_CANCELLED" });
+  } }) });
+  const context = createContext(temp);
+  await adapter.activate(context);
+  await adapter.exportCurrentWorkspace(context);
+  assert.equal(confirmed, allow);
 }
 
 const after = await fsp.readFile(sourceFile, "utf8");

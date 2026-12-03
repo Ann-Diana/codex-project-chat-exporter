@@ -994,7 +994,7 @@ test("regular VSIX builds are byte-identical and their packaged runtime exports 
     assert.equal(identities.length, 1);
     assert.deepEqual(
       { id: identities[0].attributes.Id, publisher: identities[0].attributes.Publisher, version: identities[0].attributes.Version },
-      { id: "codex-project-chat-exporter-vscode", publisher: "ann-diana", version: "0.2.2" },
+      { id: "codex-project-chat-exporter-vscode", publisher: "ann-diana", version: "0.2.29" },
     );
     const changelogAssets = collectElements(vsixManifest, "Asset")
       .filter((element) => element.attributes?.Type === "Microsoft.VisualStudio.Services.Content.Changelog");
@@ -1036,7 +1036,7 @@ test("regular VSIX builds are byte-identical and their packaged runtime exports 
     assert.equal(elementText(collectElements(vsixManifest, "Categories")[0]), extensionPackage.categories.join(","));
     assert.equal(elementText(collectElements(vsixManifest, "Tags")[0]), extensionPackage.keywords.join(","));
     assert.ok(extensionPackage.keywords.length <= 30);
-    assert.equal(extensionPackage.version, "0.2.2");
+    assert.equal(extensionPackage.version, "0.2.29");
     assert.equal(extensionPackage.name, "codex-project-chat-exporter-vscode");
     assert.equal(extensionPackage.publisher, "ann-diana");
     assert.equal(extensionPackage.pricing, "Free");
@@ -1109,7 +1109,11 @@ test("regular VSIX builds are byte-identical and their packaged runtime exports 
     const paginatedFixture = await writeSyntheticSession(codexHome);
     const exporter = await withoutNetwork(() => defaultLoadExporter({ extensionPath: installedRoot }));
     let choices = 0;
-    const result = await withoutNetwork(() => exporter.exportArchive({ codexHome, scope: "project", workspacePath: PACKAGED_MISSING_PROJECT, outputDirectory, exportProfile: "complete", documentFormats: ["docx", "pdf"], onSelectRecordedProject: ({ projects, reason }) => {
+    const approvedHistory = [];
+    const result = await withoutNetwork(() => exporter.exportArchive({ codexHome, scope: "project", workspacePath: PACKAGED_MISSING_PROJECT, outputDirectory, exportProfile: "complete", documentFormats: ["docx", "pdf"], onConfirmHistoryProject(cwd) {
+      approvedHistory.push(cwd);
+      return cwd === PACKAGED_PARENT_PROJECT;
+    }, onSelectRecordedProject: ({ projects, reason }) => {
       choices++;
       assert.equal(reason, "no-match");
       assert.equal(projects.length, 2);
@@ -1118,6 +1122,7 @@ test("regular VSIX builds are byte-identical and their packaged runtime exports 
       return childProject.cwd;
     } }));
     assert.equal(choices, 1);
+    assert.deepEqual(approvedHistory, [PACKAGED_PARENT_PROJECT]);
     const manifest = JSON.parse(await fs.readFile(result.manifestPath, "utf8"));
     assert.equal(manifest.sessions.length, 1);
     assert.equal(manifest.archive_format_version, 1);

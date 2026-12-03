@@ -3,12 +3,15 @@ import { createHash } from "node:crypto";
 import fs from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
+import zlib from "node:zlib";
 import { Readable } from "node:stream";
 import test from "node:test";
 
 import { readSessionMeta } from "../bin/export-codex-project-chats.mjs";
 import {
   SESSION_READER_IMPLEMENTATION,
+  NONEMPTY_ENCRYPTED_CONTEXT,
+  MAX_PROJECTED_RECORD_BYTES,
   SessionRecordReaderError,
   createSessionReaderSummary,
   isAttachmentDescriptor,
@@ -211,4 +214,40 @@ test("full session streaming observes cancellation before and between source chu
       })) {}
     }, (error) => error.code === "EXPORT_CANCELLED");
   } finally { await fs.rm(temp, { recursive: true, force: true }); }
+});
+
+test("encrypted context uses a constant presence marker while ordinary fields share one record budget", { skip: !zlib.zstdCompressSync }, async t => {
+  const dir = await fs.mkdtemp(path.join(os.tmpdir(), "projected-budget-"));
+  try {
+    const file = path.join(dir, "rollout.jsonl.zst");
+    const read = async payload => {
+      const bytes = Buffer.from(JSON.stringify({ payload, type: "response_item" }) + "\n");
+      await fs.writeFile(file, zlib.zstdCompressSync(bytes));
+      const peaks = [];
+      const { records } = await collect(file, SESSION_READER_IMPLEMENTATION.STREAMING, { maxProjectedRecordBytes: 1024, onRecordBufferUsage: n => peaks.push(n) });
+      return { payload: records[0].item.payload, peak: peaks[0] };
+    };
+    const png = Buffer.from([137,80,78,71,13,10,26,10,0,0,0,0]).toString("base64");
+    const whitespace = " \t\r\n".repeat(17000);
+    const { payload: image, peak } = await read({ image_url: whitespace + png });
+    assert.equal(image.image_url.decodedBytes, 12);
+    assert.equal(image.image_url.sourceSha256, createHash("sha256").update(whitespace + png).digest("hex"));
+    assert.ok(peak <= 1024);
+    assert.equal((await read({ image_url: " \t plain text" })).payload.image_url, " \t plain text");
+    await assert.rejects(read({ image_url: whitespace + "ordinary filename" }), { code: "SESSION_RECORD_BUFFER_LIMIT" });
+    const small = await read({ encrypted_content: "x", type: "compaction" });
+    const large = await read({ encrypted_content: " ".repeat(2 * 1024 * 1024) + "x", type: "compaction" });
+    assert.equal(small.payload.encrypted_content, NONEMPTY_ENCRYPTED_CONTEXT);
+    assert.equal(large.payload.encrypted_content, NONEMPTY_ENCRYPTED_CONTEXT);
+    assert.ok(large.peak > 0 && large.peak <= 1024);
+    assert.equal(large.peak, small.peak);
+    t.diagnostic("Retained record budget used for 1 and 2,097,153 encrypted characters: " + small.peak + " and " + large.peak + " bytes");
+    assert.equal((await read({ encrypted_content: "\t \n", type: "compaction" })).payload.encrypted_content, "");
+    assert.equal((await read({ output: "q".repeat(512) })).payload.output.length, 512);
+    await assert.rejects(read({ first: "a".repeat(500), second: "b".repeat(500) }), { code: "SESSION_RECORD_BUFFER_LIMIT" });
+    await assert.rejects(read({ image_url: "data:" + " ".repeat(2048) }), { code: "SESSION_RECORD_BUFFER_LIMIT" });
+    await assert.rejects(collect(file, SESSION_READER_IMPLEMENTATION.LEGACY_REFERENCE, { maxProjectedRecordBytes: 1024 }), { code: "SESSION_RECORD_BUFFER_LIMIT" });
+    await fs.writeFile(file, zlib.zstdCompressSync(JSON.stringify({ payload: { output: "q".repeat(MAX_PROJECTED_RECORD_BYTES) } }) + "\n"));
+    await assert.rejects(collect(file, SESSION_READER_IMPLEMENTATION.STREAMING), { code: "SESSION_RECORD_BUFFER_LIMIT" });
+  } finally { await fs.rm(dir, { recursive: true, force: true }); }
 });

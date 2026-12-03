@@ -13,6 +13,11 @@ const oldPath = process.platform === "win32" ? "C:\\synthetic\\old-project" : "/
 const childPath = process.platform === "win32" ? `${oldPath}\\child` : `${oldPath}/child`;
 const renamedPath = process.platform === "win32" ? "C:\\synthetic\\renamed" : "/synthetic/renamed";
 
+test("POSIX separators preserve literal backslashes even for foreign recorded paths", () => {
+  assert.notEqual(recordedPathIdentity("/synthetic/a", "posix"), recordedPathIdentity("/synthetic/a\\", "posix"));
+  assert.equal(recordedPathIdentity("/synthetic/a\\/", "posix"), "/synthetic/a\\");
+});
+
 test("Windows workspace identities normalize only semantically equivalent absolute paths", () => {
   const canonical = "C:\\Users\\Example\\Project";
   const variants = [
@@ -66,7 +71,9 @@ test("recorded-project recovery uses one inventory, exact cwd and bounded metada
           assert.equal(reason, "no-match");
           assert.equal(projects.length, 3);
           assert.ok(Object.isFrozen(projects) && projects.every(Object.isFrozen));
-          assert.deepEqual(projects.find(p => p.cwd === oldPath), {
+          const { sourceFingerprint, ...summary } = projects.find(p => p.cwd === oldPath);
+          assert.equal(sourceFingerprint.length, 64);
+          assert.deepEqual(summary, {
             cwd: oldPath,
             recordedPaths: [oldPath],
             sessionCount: 2,
@@ -76,7 +83,7 @@ test("recorded-project recovery uses one inventory, exact cwd and bounded metada
             firstSessionAt: "2026-08-01T10:00:00.000Z",
             lastSessionAt: "2026-08-01T10:00:00.000Z",
           });
-          assert.ok(projects.every(p => Object.keys(p).length === 8));
+          assert.ok(projects.every(p => Object.keys(p).length === 9));
           return oldPath;
         },
       });
@@ -469,5 +476,82 @@ test("canonical grouping preserves equivalent local namespace and UNC spellings"
     assert.equal(directoryByProject.get(drivePair[0]), directoryByProject.get(drivePair[1]));
     assert.equal(directoryByProject.get(uncPair[0]), directoryByProject.get(uncPair[1]));
     assert.notEqual(directoryByProject.get(drivePair[0]), directoryByProject.get(uncPair[0]));
+  } finally { await fs.rm(temp, { recursive: true, force: true }); }
+});
+
+test("VS Code claims a distinct local-time subfolder on every run, including concurrent collisions", async t => {
+  const { temp, codexHome } = await fixture();
+  const base = path.join(temp, "Downloads");
+  const stem = "Codex-Export_2026-11-29_15-30-00";
+  t.mock.timers.enable({ apis: ["Date"], now: new Date(2026, 10, 29, 15, 30, 0).getTime() });
+  try {
+    await fs.mkdir(base);
+    const protectedFiles = ["README.txt", "index.html", "EXPORT_INCOMPLETE.txt", "other.bin"];
+    for (const name of protectedFiles) await fs.writeFile(path.join(base, name), Buffer.from([0, 255, 1, 2]));
+    const options = { codexHome, scope: "recorded-project", recordedProjectPath: oldPath, exportProfile: "complete",
+      outputDirectory: base, createExportSubdirectory: true };
+    const first = await exportArchive(options);
+    assert.equal(first.outputDirectory, path.join(base, stem));
+    const previousManifest = await fs.readFile(first.manifestPath);
+    const second = await exportArchive(options);
+    const concurrent = await Promise.all([exportArchive(options), exportArchive(options)]);
+    const children = [first, second, ...concurrent].map(result => result.outputDirectory);
+    assert.equal(new Set(children).size, 4);
+    for (const child of children) {
+      assert.equal(path.dirname(child), base);
+      assert.ok(path.basename(child) === stem || path.basename(child).startsWith(stem + "-"));
+      assert.equal(JSON.parse(await fs.readFile(path.join(child, "manifest.json"), "utf8")).sessions.length, 2);
+    }
+    assert.deepEqual(await fs.readFile(first.manifestPath), previousManifest);
+    for (const name of protectedFiles) assert.deepEqual(await fs.readFile(path.join(base, name)), Buffer.from([0, 255, 1, 2]));
+  } finally { await fs.rm(temp, { recursive: true, force: true }); }
+});
+
+test("VS Code validates selection and source paths before reserving a child and only cleans empty reservations", async () => {
+  const { temp, codexHome } = await fixture();
+  const base = path.join(temp, "new-base");
+  const options = { codexHome, scope: "recorded-project", recordedProjectPath: oldPath, outputDirectory: base, createExportSubdirectory: true };
+  try {
+    await assert.rejects(() => exportArchive({ ...options, recordedProjectPath: renamedPath }), { code: "NO_PROJECT_MATCH" });
+    const early = new AbortController();
+    await assert.rejects(() => exportArchive({ ...options, abortSignal: early.signal, onConfirmSources: () => early.abort() }), { code: "EXPORT_CANCELLED" });
+    await assert.rejects(fs.stat(base), { code: "ENOENT" });
+    for (const invalid of [path.join(codexHome, "sessions", "absent"), path.join(codexHome, "session_index.jsonl", "absent")]) {
+      await assert.rejects(() => exportArchive({ ...options, outputDirectory: invalid }), { code: "OUTPUT_OVERLAPS_SOURCE" });
+      await assert.rejects(fs.stat(invalid), { code: "ENOENT" });
+    }
+    const atStart = new AbortController();
+    await assert.rejects(() => exportArchive({ ...options, abortSignal: atStart.signal, _assetStoreOptions: { preflightIo: {
+      async rmdir(dir) { await fs.rmdir(dir); atStart.abort(); },
+    } } }), { code: "EXPORT_CANCELLED" });
+    assert.deepEqual(await fs.readdir(base), []);
+    const during = new AbortController();
+    await assert.rejects(() => exportArchive({ ...options, abortSignal: during.signal,
+      onProgress(event) { if (event.phase === "processing") during.abort(); },
+    }), { code: "EXPORT_CANCELLED" });
+    const incomplete = await fs.readdir(base);
+    assert.equal(incomplete.length, 1);
+    await fs.access(path.join(base, incomplete[0], "EXPORT_INCOMPLETE.txt"));
+    const retry = await exportArchive(options);
+    assert.notEqual(retry.outputDirectory, path.join(base, incomplete[0]));
+    await fs.access(path.join(base, incomplete[0], "EXPORT_INCOMPLETE.txt"));
+  } finally { await fs.rm(temp, { recursive: true, force: true }); }
+});
+
+test("an unsupported base volume fails before session content is opened", async () => {
+  const { temp, codexHome } = await fixture();
+  try {
+    await fs.writeFile(path.join(codexHome, "sessions", "unread.jsonl.zst"), "invalid compressed fixture");
+    const occupied = path.join(temp, "occupied-file");
+    await fs.writeFile(occupied, "existing base file");
+    await assert.rejects(exportArchive({ codexHome, workspacePath: oldPath, outputDirectory: occupied, createExportSubdirectory: true }), { code: "EXPORT_BASE_UNAVAILABLE" });
+    assert.equal(await fs.readFile(occupied, "utf8"), "existing base file");
+    let probes = 0;
+    const outputDirectory = path.join(temp, "unused", "exports");
+    await assert.rejects(exportArchive({ codexHome, workspacePath: oldPath, outputDirectory, createExportSubdirectory: true,
+      _assetStoreOptions: { basePreflightIo: { link() { probes++; throw Object.assign(new Error("unsupported fixture"), { code: "ENOTSUP" }); } } }
+    }), { code: "ASSET_HARDLINK_UNSUPPORTED" });
+    assert.equal(probes, 1);
+    await assert.rejects(fs.access(path.dirname(outputDirectory)), { code: "ENOENT" });
   } finally { await fs.rm(temp, { recursive: true, force: true }); }
 });

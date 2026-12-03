@@ -811,7 +811,7 @@ assert.ok(html.includes(dangerousTitle), "HTML output must preserve the title in
 assert.ok(html.includes("beta\rbare\nline\r\nend"), "HTML output must preserve project metadata independently of Markdown escaping");
 
 const indexMarkdown = await fs.readFile(path.join(outputDir, "index.md"), "utf8");
-const escapedTitle = String.raw`Escaping plain \| one\|two \\ slash\\\\ before\\\|pipe \\\\\|combo C:\\Temp\\file already\\\|escaped Unicode π`;
+const escapedTitle = "Escaping plain &#124; one&#124;two &#92; slash&#92;&#92; before&#92;&#124;pipe &#92;&#92;&#124;combo C&#58;&#92;Temp&#92;file already&#92;&#124;escaped Unicode π";
 assert.ok(indexMarkdown.includes(escapedTitle), "Markdown index must completely escape table-cell content");
 
 const titleRow = indexMarkdown.split("\n").find((line) => line.includes("Escaping plain"));

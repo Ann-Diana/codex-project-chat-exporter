@@ -15,7 +15,7 @@ Choose your current workspace, a previous project or all local sessions. Keep th
   <img src="images/codex-project-chat-exporter-hero.png" alt="Illustration of Codex chat windows being exported" width="820">
 </p>
 
-> **Open Codex Exporter → Export… → choose a scope and profile → Add DOCX and PDF → choose an output folder.**
+> **Open Codex Exporter → Export… → choose a scope and profile → Add DOCX and PDF → choose a base folder.**
 
 DOCX and PDF are generated directly on your computer, without Word or LibreOffice. Local Codex session files are required; ordinary ChatGPT web conversations and cloud-only tasks are outside the supported scope.
 
@@ -51,13 +51,13 @@ Open **Codex Exporter** in the Activity Bar and select **Export…**, or run **C
 1. **Scope** – Current Workspace, Project from Codex history… or All Sessions.
 2. **Profile** – Complete export, Readable export or Source snapshots.
 3. **Document formats** – standard formats only, DOCX, PDF or both.
-4. **Output folder** – a local destination for the new export.
+4. **Base folder** – each export creates a new subfolder, for example `Codex-Export_2026-11-29_15-30-00`. If the name already exists, the exporter adds a unique suffix and starts the export without overwriting existing files.
 
-When a different recorded project path is selected, the extension asks for confirmation before continuing. Cancelling a picker creates no export and does not replace the last successful export state. The output folder is created only when an export actually starts.
+When a different recorded project path is selected, the extension asks for confirmation before continuing. Cancelling a picker creates no export and does not replace the last successful export state. The dated subfolder is created after source selection and path checks. Both open commands use the latest completed subfolder.
 
 ### Existing export files
 
-If required export files already exist with different bytes, the export stops without overwriting them. The collision message offers **Anderen Ordner wählen…** (choose another folder) to retry the same scope, profile and document formats in a fresh destination, or **Ordner öffnen** (open folder) to inspect the attempted destination. The alternate folder applies only to this run; saved settings stay unchanged. Picker selections are never reused automatically. Cancelling or closing either dialog starts no retry and preserves the last successful export status.
+If the base path is occupied by a file or a file conflict occurs inside a running export, the extension offers another base folder. Choose **Choose Another Folder…** to retry the confirmed sources, profile and document formats in a new subfolder. **Open Folder** opens the attempted folder when available. The alternate folder applies only to this run; saved settings stay unchanged. Picker selections are never reused automatically. Cancelling or closing either dialog starts no retry and preserves the last successful export status.
 
 ### Scopes
 
@@ -93,7 +93,7 @@ DOCX, PDF or both can be added to any profile. Both document formats are rendere
 
 ## Settings
 
-- **Output Directory** (`codexProjectChatExporter.outputDirectory`) – optional absolute local destination. If empty, the extension asks for a folder for every export. Picker selections apply only to the current run.
+- **Output Directory** (`codexProjectChatExporter.outputDirectory`) – optional absolute local base folder for dated export subfolders. If empty, the extension asks for a folder for every export. Picker selections apply only to the current run.
 - **Codex Home** (`codexProjectChatExporter.codexHome`) – optional absolute local Codex data directory. If empty, the extension uses `CODEX_HOME` or the default `.codex` folder.
 - **Path Style** (`codexProjectChatExporter.pathStyle`) – short Windows-friendly paths or longer readable names.
 - **Include Tools** (`codexProjectChatExporter.includeTools`) – disabled by default; includes potentially sensitive Tool, Browser and `view_image` records plus selected assets in readable outputs. Raw JSONL remains unchanged.
