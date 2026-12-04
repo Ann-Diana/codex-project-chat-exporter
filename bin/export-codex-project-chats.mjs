@@ -92,6 +92,7 @@ import {
   writeSeparatedOutputFile,
 } from "../lib/safe-publication.mjs";
 import { REDACTION_PATTERNS, redactSecrets } from "../lib/secret-redaction.mjs";
+import { markdownMetadata, mdCell } from "../lib/markdown-escape.mjs";
 
 const VERSION = "0.4.0";
 const EXPORT_PROFILE = Object.freeze({
@@ -4591,19 +4592,6 @@ function formatDerivedTimestamp(value) {
 function formatDerivedTimestampSuffix(value) {
   const timestamp = formatDerivedTimestamp(value);
   return timestamp ? ` – ${timestamp}` : "";
-}
-function mdCell(value, linkLabel = false, heading = false) {
-  const text = String(value ?? "").replaceAll("\r\n", " ").replaceAll("\r", " ").replaceAll("\n", " ");
-  // Encode Markdown delimiters and GFM autolink punctuation as literal text.
-  const delimiters = "&<>[]()!*/_~\\|`@:";
-  const chars = Array.from(text);
-  return chars.map((ch, index) => {
-    const domainDot = !linkLabel && ch === "." && Boolean(chars[index + 1]?.trim());
-    return delimiters.includes(ch) || domainDot || (heading && ch === "#") ? "&#" + ch.codePointAt(0) + ";" : ch;
-  }).join("");
-}
-function markdownMetadata(value) {
-  return mdCell(value, false, true);
 }
 function indexUrl(relPath) {
   return toPosixPath(relPath).split("/").map(segment => encodeURIComponent(segment).replaceAll("(", "%28").replaceAll(")", "%29")).join("/");

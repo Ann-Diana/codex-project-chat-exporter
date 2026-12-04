@@ -19,6 +19,7 @@ import {
   USER_PNG_BASE64,
   linearSession,
   writeClaudeCodeFixture,
+  writeJsonl,
 } from "./fixtures/claude-code/sessions.mjs";
 
 const execute = promisify(execFile);
@@ -26,6 +27,11 @@ const sha256 = (bytes) => createHash("sha256").update(bytes).digest("hex");
 
 async function tempRoot(name) {
   return fs.realpath(await fs.mkdtemp(path.join(os.tmpdir(), name)));
+}
+
+// Markdown metadata and index cells encode delimiters as numeric entities.
+function decodeEntities(text) {
+  return text.replace(/&#(\d+);/g,(_, code) => String.fromCodePoint(Number(code)));
 }
 
 async function hashSources(files) {
@@ -138,7 +144,8 @@ test("complete export keeps Raw byte-identical, separates sources and renders al
       "tool-call": 1,
       "tool-result": 1,
     });
-    const markdown = await fs.readFile(path.join(out, linear.markdown_file), "utf8");
+    const markdownSource = await fs.readFile(path.join(out, linear.markdown_file), "utf8");
+    const markdown = decodeEntities(markdownSource);
     const headings = markdown.split("\n").filter((line) => line.startsWith("## ")).map((line) => line.replace(/ · .*$/, ""));
     assert.deepEqual(headings, [
       "## Automatic runtime context – system-reminder",
@@ -161,7 +168,7 @@ test("complete export keeps Raw byte-identical, separates sources and renders al
     assert.equal(rewind.branch_points, 1);
     assert.equal(rewind.subagent_transcripts_not_included, 1);
     assert.equal(rewind.spilled_tool_results_not_included, 1);
-    const rewindMarkdown = await fs.readFile(path.join(out, rewind.markdown_file), "utf8");
+    const rewindMarkdown = decodeEntities(await fs.readFile(path.join(out, rewind.markdown_file), "utf8"));
     assert.match(rewindMarkdown, /1 subagent transcript\(s\) stored next to this session are not included/);
     assert.match(rewindMarkdown, /1 branch point\(s\)/);
     assert.match(rewindMarkdown, /working directory changed during this session/);
@@ -175,7 +182,7 @@ test("complete export keeps Raw byte-identical, separates sources and renders al
 
     // A second export into the same folder is verified against the first manifest.
     const again = await exportClaudeCodeArchive({ claudeHome: home, outputDirectory: out, scope: "all", documentFormats: ["docx", "pdf"] });
-    assert.equal(await fs.readFile(path.join(out, linear.markdown_file), "utf8"), markdown);
+    assert.equal(await fs.readFile(path.join(out, linear.markdown_file), "utf8"), markdownSource);
     assert.equal(again.exportedSessionCount, 3);
   } finally {
     await fs.rm(root, { recursive: true, force: true });
@@ -193,7 +200,7 @@ test("tools, readable profile and project selection", async () => {
     assert.deepEqual(manifest.sessions.map((row) => row.session_id), [LINEAR_SESSION_ID, REWIND_SESSION_ID], "only the selected project is exported and needs no suffix");
     assert.ok(manifest.sessions.every((row) => row.raw_export_file === "" && row.raw_copy_status === "NOT_INCLUDED"));
     await assert.rejects(fs.access(path.join(root, "readable", "raw")));
-    const markdown = await fs.readFile(path.join(root, "readable", manifest.sessions[0].markdown_file), "utf8");
+    const markdown = decodeEntities(await fs.readFile(path.join(root, "readable", manifest.sessions[0].markdown_file), "utf8"));
     assert.match(markdown, /## Tool call – Read/);
     assert.match(markdown, /## Tool result/);
     assert.match(markdown, /Done – shipped\./, "readable prose normalization applies");
@@ -207,6 +214,27 @@ test("tools, readable profile and project selection", async () => {
 
     const listed = await listClaudeCodeProjects({ claudeHome: home });
     assert.deepEqual(listed.projects.map((project) => project.sessions), [2, 1]);
+  } finally {
+    await fs.rm(root, { recursive: true, force: true });
+  }
+});
+
+test("titles cannot break the Markdown index or inject markup", async () => {
+  const root = await tempRoot("claude-escape-");
+  try {
+    const home = path.join(root, "home");
+    const title = String.raw`Pipe \| <b>bold</b> [link](https://example.test)`;
+    await writeJsonl(path.join(home, "projects", "-work-alpha", `${LINEAR_SESSION_ID}.jsonl`), [...linearSession(), { type: "custom-title", customTitle: title, sessionId: LINEAR_SESSION_ID }]);
+    const result = await exportClaudeCodeArchive({ claudeHome: home, outputDirectory: path.join(root, "out"), scope: "all" });
+    const index = await fs.readFile(path.join(root, "out", "index.md"), "utf8");
+    const row = index.split("\n").find((line) => line.includes("Pipe"));
+    assert.equal(row.split("|").length, 8, "the title stays inside one table cell");
+    assert.ok(!/[\\<>[\]]/.test(row.split("|")[2]), "backslashes and markup delimiters are encoded");
+    assert.equal(decodeEntities(row.split("|")[2].trim()), title);
+    const manifest = JSON.parse(await fs.readFile(result.manifestPath, "utf8"));
+    const heading = (await fs.readFile(path.join(root, "out", manifest.sessions[0].markdown_file), "utf8")).split("\n")[0];
+    assert.ok(!heading.includes("<b>"));
+    assert.equal(decodeEntities(heading), `# ${title}`);
   } finally {
     await fs.rm(root, { recursive: true, force: true });
   }
