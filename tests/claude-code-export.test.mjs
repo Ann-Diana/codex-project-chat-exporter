@@ -4,11 +4,13 @@ import { createHash } from "node:crypto";
 import fs from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
+import { Writable } from "node:stream";
+import { finished } from "node:stream/promises";
 import test from "node:test";
 import { promisify } from "node:util";
 
-import { exportClaudeCodeArchive, listClaudeCodeProjects } from "../lib/claude-code-export.mjs";
-import { discoverClaudeCodeSessions, projectClaudeCodeRecord, splitRuntimeContext } from "../lib/claude-code-source.mjs";
+import { exportClaudeCodeArchive, listClaudeCodeProjects, renderSessionEntries, scanSessionForReading, writeChunk } from "../lib/claude-code-export.mjs";
+import { discoverClaudeCodeSessions, projectClaudeCodeRecord, readClaudeCodeSessionMeta, splitRuntimeContext } from "../lib/claude-code-source.mjs";
 import {
   ALPHA_CWD,
   CLAUDE_CODE_VERSION,
@@ -53,7 +55,7 @@ test("record projection maps roles and reports every omitted part", () => {
   const projected = records.map((record) => projectClaudeCodeRecord(record, { includeTools: false }));
   const roles = projected.flatMap((entry) => entry.entries.map((value) => `${value.role}:${value.label}`));
   assert.deepEqual(roles, [
-    "RUNTIME_CONTEXT:Automatic runtime context – system-reminder",
+    "RUNTIME_CONTEXT:Probable runtime context (identified by tag only) – system-reminder",
     "USER:User",
     "ASSISTANT:Assistant",
     "ASSISTANT:Assistant",
@@ -148,7 +150,7 @@ test("complete export keeps Raw byte-identical, separates sources and renders al
     const markdown = decodeEntities(markdownSource);
     const headings = markdown.split("\n").filter((line) => line.startsWith("## ")).map((line) => line.replace(/ · .*$/, ""));
     assert.deepEqual(headings, [
-      "## Automatic runtime context – system-reminder",
+      "## Probable runtime context (identified by tag only) – system-reminder",
       "## User",
       "## Assistant",
       "## Conversation compacted",
@@ -235,6 +237,119 @@ test("titles cannot break the Markdown index or inject markup", async () => {
     const heading = (await fs.readFile(path.join(root, "out", manifest.sessions[0].markdown_file), "utf8")).split("\n")[0];
     assert.ok(!heading.includes("<b>"));
     assert.equal(decodeEntities(heading), `# ${title}`);
+  } finally {
+    await fs.rm(root, { recursive: true, force: true });
+  }
+});
+
+test("tag-only wrappers in typed user text are labelled as a heuristic", async () => {
+  const literal = "<system-reminder>This is a literal example typed by the user.</system-reminder>";
+  const typed = projectClaudeCodeRecord({ type: "user", isMeta: false, message: { content: literal } });
+  assert.deepEqual(typed.entries.map((entry) => [entry.role, entry.label, entry.provenance, entry.text]), [
+    ["RUNTIME_CONTEXT", "Probable runtime context (identified by tag only) – system-reminder", "TAG_ONLY", literal],
+  ], "the text is kept and its origin is not claimed as proven");
+  const control = projectClaudeCodeRecord({ type: "user", isMeta: false, message: { content: "Plain typed text." } });
+  assert.deepEqual(control.entries.map((entry) => [entry.role, entry.label]), [["USER", "User"]]);
+  const proven = projectClaudeCodeRecord({ type: "user", isMeta: true, message: { content: literal } });
+  assert.deepEqual(proven.entries.map((entry) => [entry.role, entry.label, entry.provenance]), [["RUNTIME_CONTEXT", "Automatic runtime context", undefined]], "isMeta stays proven runtime context");
+
+  const root = await tempRoot("claude-literal-");
+  try {
+    const home = path.join(root, "home");
+    const id = "a3333333-3333-4333-8333-333333333333";
+    const record = (uuid, parentUuid, second, content, extra = {}) => ({ type: "user", uuid, parentUuid, sessionId: id, cwd: ALPHA_CWD, timestamp: `2026-12-04T09:00:0${second}.000Z`, isSidechain: false, message: { role: "user", content }, ...extra });
+    await writeJsonl(path.join(home, "projects", "-work-alpha", `${id}.jsonl`), [
+      record("p1", null, 1, literal),
+      record("p2", "p1", 2, literal),
+      record("p3", "p1", 3, "<system-reminder>A second literal example.</system-reminder>"),
+    ]);
+    const result = await exportClaudeCodeArchive({ claudeHome: home, outputDirectory: path.join(root, "out"), scope: "all" });
+    const row = result.rows[0];
+    assert.equal(row.title, deriveExpectedTitle(literal), "a tag-only prompt still gives the title when nothing else does");
+    assert.equal(row.branch_points, 1, "tag-only prompts count for branch points");
+    assert.equal(row.runtime_context_identified_by_tag_only, 3);
+    const markdown = decodeEntities(await fs.readFile(path.join(root, "out", row.markdown_file), "utf8"));
+    assert.match(markdown, /3 text block\(s\) in user records start with a tag Claude Code uses for automatic context/);
+    assert.ok(markdown.includes(literal), "the typed text is preserved");
+  } finally {
+    await fs.rm(root, { recursive: true, force: true });
+  }
+});
+
+function deriveExpectedTitle(text) {
+  return text.length <= 96 ? text : `${text.slice(0, 95).trimEnd()}…`;
+}
+
+test("start and end timestamps are compared as instants", async () => {
+  const root = await tempRoot("claude-time-");
+  try {
+    const home = path.join(root, "home");
+    const id = "a4444444-4444-4444-8444-444444444444";
+    const record = (uuid, timestamp) => ({ type: "user", uuid, parentUuid: null, sessionId: id, cwd: ALPHA_CWD, timestamp, message: { role: "user", content: "x" } });
+    await writeJsonl(path.join(home, "projects", "-work-alpha", `${id}.jsonl`), [
+      record("t1", "2026-12-04T09:00:00Z"),
+      record("t2", "2026-12-04T10:00:00+02:00"),
+      record("t3", "2026-12-04T09:30:00.5Z"),
+      record("t4", "2026-12-04T09:30:00.123456Z"),
+    ]);
+    const [discovered] = (await discoverClaudeCodeSessions(home)).sessions;
+    const meta = await readClaudeCodeSessionMeta(discovered);
+    assert.equal(meta.timestamp, "2026-12-04T10:00:00+02:00", "08:00 UTC is earlier than 09:00 UTC");
+    assert.equal(meta.latestTimestamp, "2026-12-04T09:30:00.5Z", "fractions are compared by value, not by digits");
+  } finally {
+    await fs.rm(root, { recursive: true, force: true });
+  }
+});
+
+test("large sessions stream with bounded retention and honour write back-pressure", async () => {
+  const root = await tempRoot("claude-large-");
+  try {
+    const home = path.join(root, "home");
+    const id = "a5555555-5555-4555-8555-555555555555";
+    const recordCount = 40;
+    const block = "x".repeat(256 * 1024);
+    const records = [];
+    for (let index = 0; index < recordCount; index += 1) {
+      records.push({ type: "assistant", uuid: `l${index}`, parentUuid: index ? `l${index - 1}` : null, sessionId: id, cwd: ALPHA_CWD, timestamp: "2026-12-04T09:00:00.000Z", message: { id: `msg_${index}`, role: "assistant", content: [{ type: "text", text: `${index}:${block}` }] } });
+    }
+    const file = path.join(home, "projects", "-work-alpha", `${id}.jsonl`);
+    await writeJsonl(file, records);
+
+    // Pass 1 keeps counts only, not the 10 MiB of text.
+    const noAssets = { beginAttachment: async () => {}, abortRecord: async () => {}, commitRecord: async () => {} };
+    const scan = await scanSessionForReading(file, id, { assetStore: noAssets, includeTools: false });
+    assert.deepEqual(scan.entryCounts, { ASSISTANT: recordCount });
+    assert.ok(JSON.stringify(scan).length < 1024, "the scan result holds no message text");
+
+    // Pass 2 hands over one entry at a time and waits for the consumer.
+    let active = 0;
+    let delivered = 0;
+    await renderSessionEntries(file, { includeTools: false }, async (entry) => {
+      active += 1;
+      assert.equal(active, 1, "entries are not delivered ahead of the consumer");
+      assert.ok(entry.text.startsWith(`${delivered}:`));
+      await new Promise((resolve) => setImmediate(resolve));
+      delivered += 1;
+      active -= 1;
+    });
+    assert.equal(delivered, recordCount);
+
+    // writeChunk waits for a slow stream to drain instead of queueing the session.
+    let maxQueued = 0;
+    const slow = new Writable({ highWaterMark: 1024, write(chunk, _encoding, callback) { setImmediate(callback); } });
+    const chunk = "y".repeat(64 * 1024);
+    for (let index = 0; index < 32; index += 1) {
+      await writeChunk(slow, chunk);
+      maxQueued = Math.max(maxQueued, slow.writableLength);
+    }
+    slow.end();
+    await finished(slow);
+    assert.ok(maxQueued <= chunk.length, `at most one chunk is queued (${maxQueued} bytes)`);
+
+    // The complete export keeps all text without truncation.
+    const result = await exportClaudeCodeArchive({ claudeHome: home, outputDirectory: path.join(root, "out"), scope: "all" });
+    const markdown = await fs.readFile(path.join(root, "out", result.rows[0].markdown_file), "utf8");
+    assert.equal(markdown.split(block).length - 1, recordCount);
   } finally {
     await fs.rm(root, { recursive: true, force: true });
   }

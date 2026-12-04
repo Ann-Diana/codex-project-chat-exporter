@@ -18,7 +18,7 @@ Only regular files named `<uuid>.jsonl` are exported. Set-aside transcripts (`*.
 | Transcript content | Reading view |
 | --- | --- |
 | `user` text | User |
-| Leading `<system-reminder>`, `<task-notification>` and `<local-command-*>` blocks | Automatic runtime context |
+| Leading `<system-reminder>`, `<task-notification>` and `<local-command-*>` blocks in other `user` records | Probable runtime context (identified by tag only); text typed in that form is labelled the same way |
 | `user` with `isMeta` | Automatic runtime context |
 | `user` with `isCompactSummary`; `system` `compact_boundary` | Compaction summary; Conversation compacted |
 | `user`/`assistant` with `isSidechain` | Subagent input; Subagent response |
@@ -28,7 +28,7 @@ Only regular files named `<uuid>.jsonl` are exported. Set-aside transcripts (`*.
 | `thinking`, `redacted_thinking` | Not shown |
 | Every other record type or content part | Not shown |
 
-Nothing is dropped silently. Each reading view states how many thinking blocks, tool calls, tool results and metadata records it omits, and `manifest.json` lists every omitted kind with its count (`reading_view_omissions`). Records appear in file order. Two user prompts with the same parent, which a rewind leaves behind, are reported as branch points. A changed working directory is named in the reading view.
+Nothing is dropped silently. Each reading view states how many thinking blocks, tool calls, tool results and metadata records it omits, and `manifest.json` lists every omitted kind with its count (`reading_view_omissions`). Tag-only runtime context is counted in `manifest.json` (`runtime_context_identified_by_tag_only`) and named in the reading view. Records appear in file order. Two user prompts with the same parent, which a rewind leaves behind, are reported as branch points. A changed working directory is named in the reading view.
 
 ## Archive
 
