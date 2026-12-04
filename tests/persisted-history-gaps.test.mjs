@@ -141,8 +141,8 @@ test("#41590 persisted collaboration and Unified Exec records remain classified,
     const subagentSource = (await fs.readFile(withSubagent.source_jsonl, "utf8")).trim().split("\n").map((line) => JSON.parse(line));
     assert.equal(subagentSource[0].payload.parent_thread_id, mainSessionId, "the independent subagent source must retain its explicit parent link");
 
-    const withoutMarkdown = await fs.readFile(path.join(withoutTools.outputDirectory, withoutMain.markdown_file), "utf8");
-    const withMarkdown = await fs.readFile(path.join(withTools.outputDirectory, withMain.markdown_file), "utf8");
+    const withoutMarkdown = (await fs.readFile(path.join(withoutTools.outputDirectory, withoutMain.markdown_file), "utf8")).replaceAll("&#95;", "_");
+    const withMarkdown = (await fs.readFile(path.join(withTools.outputDirectory, withMain.markdown_file), "utf8")).replaceAll("&#95;", "_");
     const withoutHtml = await fs.readFile(withoutTools.htmlIndexPath, "utf8");
     const withHtml = await fs.readFile(withTools.htmlIndexPath, "utf8");
     const withoutDocx = xmlText(await docxXml(withoutTools.outputDirectory, withoutMain.docx_file));

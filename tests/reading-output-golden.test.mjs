@@ -231,10 +231,10 @@ test("version 0.4.0 reference and streaming readers preserve all profile golden 
           "## User – 2026-01-02T10:00:01.000Z",
           "## Assistant – 2026-01-02T10:00:02.000Z",
           "<summary>Unclassified user-role record",
-          "## Tool function_call – fixture_tool",
+          "## Tool function&#95;call – fixture&#95;tool",
         ]);
         assert.match(subagentMarkdown, /<summary>Subagent input \/ parent-agent handoff/);
-        assert.match(activeMarkdown, /- Models: gpt-5\.5 → gpt-5\.6-sol/);
+        assert.match(activeMarkdown, /- Models: gpt-5&#46;5 → gpt-5&#46;6-sol/);
         assert.equal(activeMarkdown.includes(SMALL_PNG_DATA_URL), false, "the current reading view must not inline the embedded image payload");
         assert.match(activeMarkdown, /!\[Attachment 1\]\(\.\.\/\.\.\/assets\/[0-9a-f]{64}\.png\)/);
         const markdownIndex = await fs.readFile(path.join(outputDir, "index.md"), "utf8");
@@ -371,6 +371,12 @@ test("index metadata stays literal and readable Raw links resolve to the origina
     const md = await fs.readFile(result.markdownIndexPath, "utf8");
     const dom = xml2js("<root>" + marked.parse(md) + "</root>", { compact: false });
     const elements = (n, tag) => [...(n.name === tag ? [n] : []), ...(n.elements || []).flatMap(child => elements(child, tag))];
+    const sessionMd = await fs.readFile(path.join(result.outputDirectory, result.rows[0].markdown_file), "utf8");
+    const header = sessionMd.split("\n>").at(0);
+    const parsedHeader = xml2js("<root>" + marked.parse(header) + "</root>", { compact: false });
+    assert.deepEqual(elements(parsedHeader, "h1")[0].elements, [{ type: "text", text: title }]);
+    for (const tag of ["img", "a", "b"]) assert.equal(elements(parsedHeader, tag).length, 0);
+    assert.ok(elements(parsedHeader, "li").some(node => node.elements[0].text === "Project: " + cwd));
     const cells = elements(dom, "td");
     assert.equal(cells[0].elements[0].text, "www.example.invalid");
     assert.deepEqual(cells[1].elements, [{ type: "text", text: title }]);

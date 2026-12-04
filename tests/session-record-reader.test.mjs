@@ -70,6 +70,11 @@ test("legacy reference and streaming bridge produce identical committed record p
 
     const legacy = await collect(file, SESSION_READER_IMPLEMENTATION.LEGACY_REFERENCE);
     const streaming = await collect(file, SESSION_READER_IMPLEMENTATION.STREAMING, { inputChunkBytes: 4096, tokenOptions: { maxDepth: 256, maxStringChunkChars: 17 } });
+    for (const run of [legacy, streaming]) {
+      const decoded = run.records.flatMap(record => record.attachments)[0];
+      assert.ok(isAttachmentDescriptor(decoded));
+      assert.equal(isAttachmentDescriptor(JSON.parse(JSON.stringify(decoded))), false);
+    }
     assert.deepEqual(streaming, legacy);
     assert.equal(streaming.records.length, records.length);
     assert.deepEqual(streaming.records.map((record) => record.item.type), records.map((record) => record.type));

@@ -6,6 +6,16 @@ The latest published release is `v0.4.0`, dated 2026-09-23.
 
 ## Unreleased
 
+### VS Code extension candidate 0.2.31
+
+- Verify Markdown image markers with bounded PNG and JPEG reads, including JPEG frame headers late in the file. The exporter still verifies the entire local attachment before using its dimensions.
+
+### VS Code extension candidate 0.2.30
+
+- Reject destinations inside protected source directories, including ordinary names starting with two dots. Bound title-index line, field and retained metadata sizes before export.
+- Render session Markdown metadata as literal text and bind attachment-manifest uses to verified decoded occurrences.
+- The separate Windows launcher passes free-text arguments directly to Node and creates a private report for each diagnostic run.
+
 ### VS Code extension candidate 0.2.29
 
 - Keep POSIX project identities and Raw filenames with literal backslashes distinct. Preserve local index links and render project names and titles as text, including protocol-relative URLs.

@@ -5,7 +5,6 @@ import { createHash, randomUUID } from "node:crypto";
 import os from "node:os";
 import path from "node:path";
 import { performance } from "node:perf_hooks";
-import readline from "node:readline";
 import { Writable } from "node:stream";
 import { finished } from "node:stream/promises";
 import { fileURLToPath, pathToFileURL } from "node:url";
@@ -30,7 +29,6 @@ import {
 } from "../lib/document-model.mjs";
 import {
   buildDeterministicDocx,
-  imageDimensions,
   resolveVerifiedAsset,
   validateCanonicalDocx,
 } from "../lib/docx-renderer.mjs";
@@ -1559,21 +1557,63 @@ async function writeHistoryPrefixSnapshots(entries, outputDir, sourceProtection,
   }
 }
 
-async function readSessionIndex(indexPath, profiler = null, signal = undefined) {
+// Charge bounded physical lines before JSON parsing, then bound the retained index.
+const TITLE_INDEX_LIMITS = Object.freeze({
+  lineBytes: 1024 * 1024, retainedBytes: 32 * 1024 * 1024,
+  idBytes: 4096, titleBytes: 64 * 1024, timestampBytes: 256,
+});
+
+async function readSessionIndex(indexPath, profiler = null, signal = undefined, limits = TITLE_INDEX_LIMITS) {
   const result = new Map();
   throwIfExportAborted(signal);
   if (!fs.existsSync(indexPath)) return result;
-  const indexStat = await fsp.stat(indexPath).catch(() => null);
-  profiler?.addPhase("session_discovery_and_metadata", 0, indexStat?.size || 0, 0);
-  const rl = readline.createInterface({ input: fs.createReadStream(indexPath, { encoding: "utf8", signal }), crlfDelay: Infinity });
-  for await (const line of rl) {
-    throwIfExportAborted(signal);
-    if (!line.trim()) continue;
-    try {
-      const item = JSON.parse(line);
-      if (item.id) result.set(item.id, { threadName: item.thread_name || "", updatedAt: item.updated_at || "" });
-    } catch {}
+  const indexStat = await fsp.stat(indexPath);
+  profiler?.addPhase("session_discovery_and_metadata", 0, indexStat.size, 0);
+  const buffer = Buffer.allocUnsafe(limits.lineBytes);
+  let length = 0;
+  let retainedBytes = 0;
+  function sizeOf(id, threadName, updatedAt) {
+    // Charge each Map entry even when its fields are short.
+    return 128 + Buffer.byteLength(id) + Buffer.byteLength(threadName) + Buffer.byteLength(updatedAt);
   }
+  function consumeLine() {
+    if (!length) return;
+    let item;
+    try { item = JSON.parse(buffer.toString("utf8", 0, length)); } catch { return; }
+    if (!item || !Object.hasOwn(item, "id") || item.id == null || item.id === "") return;
+    const { id, thread_name: title, updated_at: updated } = item;
+    const threadName = title ?? "";
+    const updatedAt = updated ?? "";
+    for (const [value, max] of [[id, limits.idBytes], [threadName, limits.titleBytes], [updatedAt, limits.timestampBytes]]) {
+      if (typeof value !== "string") throw new ExportError("SESSION_INDEX_INVALID_FIELD", "A session index field must be text");
+      if (Buffer.byteLength(value) > max) throw new ExportError("SESSION_INDEX_LIMIT_EXCEEDED", "A session index field exceeds its byte limit");
+    }
+    const previous = result.get(id);
+    if (previous) retainedBytes -= sizeOf(id, previous.threadName, previous.updatedAt);
+    retainedBytes += sizeOf(id, threadName, updatedAt);
+    if (retainedBytes > limits.retainedBytes) throw new ExportError("SESSION_INDEX_LIMIT_EXCEEDED", "The retained session index exceeds its byte limit");
+    // Detach small retained slices from the complete parsed line while preserving UTF-16.
+    const detach = value => Buffer.from(value, "utf16le").toString("utf16le");
+    result.set(detach(id), { threadName: detach(threadName), updatedAt: detach(updatedAt) });
+  }
+  const input = fs.createReadStream(indexPath, { signal });
+  for await (const chunk of input) {
+    throwIfExportAborted(signal);
+    let start = 0;
+    for (let pos = 0; pos <= chunk.length; pos++) {
+      if (pos < chunk.length && chunk[pos] !== 10 && chunk[pos] !== 13) continue;
+      const bytes = pos - start;
+      if (bytes > buffer.length - length) throw new ExportError("SESSION_INDEX_LIMIT_EXCEEDED", "A session index line exceeds its byte limit");
+      chunk.copy(buffer, length, start, pos);
+      length += bytes;
+      if (pos < chunk.length) {
+        consumeLine();
+        length = 0;
+      }
+      start = pos + 1;
+    }
+  }
+  consumeLine();
   return result;
 }
 
@@ -4480,7 +4520,7 @@ async function sha256File(file, abortSignal = undefined) {
 
 function validatedSourceRelativePath(sourcePath, sourceRootPath) {
   const relative = path.relative(path.resolve(sourceRootPath), path.resolve(sourcePath));
-  if (!relative || relative.startsWith("..") || path.isAbsolute(relative)) throw new ExportError("INVALID_SOURCE_RELATIVE_PATH", `Source file is outside its declared ${path.basename(sourceRootPath)} root: ${path.basename(sourcePath)}`);
+  if (!relative || !isPathInside(sourcePath, sourceRootPath)) throw new ExportError("INVALID_SOURCE_RELATIVE_PATH", `Source file is outside its declared ${path.basename(sourceRootPath)} root: ${path.basename(sourcePath)}`);
   return toPosixPath(relative);
 }
 
@@ -4545,7 +4585,7 @@ function isPathInside(candidate, root) {
   const normalizedCandidate = normalizePathForCompare(candidate);
   const normalizedRoot = normalizePathForCompare(root);
   const relative = path.relative(normalizedRoot, normalizedCandidate);
-  return relative === "" || (!!relative && !relative.startsWith("..") && !path.isAbsolute(relative));
+  return relative === "" || (relative !== ".." && !relative.startsWith(".." + path.sep) && !path.isAbsolute(relative));
 }
 function matchesProject(cwd, filter) {
   if (!filter) return true;
@@ -4721,8 +4761,8 @@ async function writeSessionDocuments(meta, paths, profiler = null, profileSessio
       const entry = assetStore.assetForDescriptor(descriptor);
       if (!entry?.renderable || !["png", "jpg"].includes(entry.extension)) continue;
       if (!renderedImageChecks.has(entry.sha256)) {
-        const asset = await resolveVerifiedAsset(assetStore, context.outputDir, { ...descriptor, origin: { recordOrdinal: recordNumber } });
-        renderedImageChecks.set(entry.sha256, Boolean(imageDimensions(asset.data, asset.extension)));
+        const asset = await resolveVerifiedAsset(assetStore, context.outputDir, { ...descriptor, origin: { recordOrdinal: recordNumber } }, { dimensionsOnly: true });
+        renderedImageChecks.set(entry.sha256, Boolean(asset.dimensions));
       }
       if (renderedImageChecks.get(entry.sha256)) accepted.add(part);
     }
@@ -4750,15 +4790,15 @@ async function writeSessionDocuments(meta, paths, profiler = null, profileSessio
 
   const processRecords = async (out) => {
     if (out) {
-      writeLine(out, `# ${meta.displayTitle || meta.title || "Codex Project Chat Export"}`);
+      writeLine(out, `# ${markdownMetadata(meta.displayTitle || meta.title || "Codex Project Chat Export")}`);
       writeLine(out, "");
-      writeLine(out, `- Project: ${meta.cwd || ""}`);
-      writeLine(out, `- Storage: ${meta.storage || "active"}`);
-      writeLine(out, `- Session ID: ${meta.id || ""}`);
+      writeLine(out, `- Project: ${markdownMetadata(meta.cwd || "")}`);
+      writeLine(out, `- Storage: ${markdownMetadata(meta.storage || "active")}`);
+      writeLine(out, `- Session ID: ${markdownMetadata(meta.id || "")}`);
       writeLine(out, `- Started: ${formatDerivedTimestamp(meta.timestamp)}`);
       writeLine(out, `- Updated: ${formatDerivedTimestamp(stats.updatedAt)}`);
-      if (modelSummary.value) writeLine(out, `- ${modelSummary.label}: ${modelSummary.value}`);
-      if (rawRel) writeLine(out, `- Raw JSONL: ${toPosixPath(rawRel)}`);
+      if (modelSummary.value) writeLine(out, `- ${modelSummary.label}: ${markdownMetadata(modelSummary.value)}`);
+      if (rawRel) writeLine(out, `- Raw JSONL: ${markdownMetadata(toPosixPath(rawRel))}`);
       writeLine(out, "");
       writeLine(out, rawRel ? "> Markdown is a classified, derived reading view. The raw JSONL file is the canonical lossless session snapshot." : "> Markdown is a classified, derived reading view.");
       if (redactMarkdown) writeLine(out, rawRel ? "> Known token-shaped secrets are masked when detected in this reading view; the raw snapshot remains unchanged." : "> Known token-shaped secrets are masked when detected in this reading view.");
@@ -4853,7 +4893,7 @@ async function writeSessionDocuments(meta, paths, profiler = null, profileSessio
           const label = `Tool ${projected.toolType}${projected.toolName ? ` – ${projected.toolName}` : ""}`;
           const fence = markdownFence(renderedToolText);
           if (out) {
-            writeLine(out, `## ${label}${formatDerivedTimestampSuffix(projected.timestamp)}`);
+            writeLine(out, `## ${markdownMetadata(label)}${formatDerivedTimestampSuffix(projected.timestamp)}`);
             writeLine(out, "");
             writeLine(out, `${fence}text`);
             writeLine(out, renderedToolText);
@@ -5722,15 +5762,18 @@ function formatDerivedTimestampSuffix(value) {
   const timestamp = formatDerivedTimestamp(value);
   return timestamp ? ` – ${timestamp}` : "";
 }
-function mdCell(value, linkLabel = false) {
+function mdCell(value, linkLabel = false, heading = false) {
   const text = String(value ?? "").replaceAll("\r\n", " ").replaceAll("\r", " ").replaceAll("\n", " ");
   // Encode Markdown delimiters and GFM autolink punctuation as literal text.
   const delimiters = "&<>[]()!*/_~\\|`@:";
   const chars = Array.from(text);
   return chars.map((ch, index) => {
     const domainDot = !linkLabel && ch === "." && Boolean(chars[index + 1]?.trim());
-    return delimiters.includes(ch) || domainDot ? "&#" + ch.codePointAt(0) + ";" : ch;
+    return delimiters.includes(ch) || domainDot || (heading && ch === "#") ? "&#" + ch.codePointAt(0) + ";" : ch;
   }).join("");
+}
+function markdownMetadata(value) {
+  return mdCell(value, false, true);
 }
 function indexUrl(relPath) {
   return toPosixPath(relPath).split("/").map(segment => encodeURIComponent(segment).replaceAll("(", "%28").replaceAll(")", "%29")).join("/");
@@ -6034,6 +6077,7 @@ export {
   parseArgs,
   portableBasename,
   redactSecrets,
+  readSessionIndex,
   readSessionMeta,
   readSessionDiscoveryMeta,
   partitionRolloutSources,

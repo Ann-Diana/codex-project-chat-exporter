@@ -164,6 +164,13 @@ test("deduplication preserves every ordered usage while canonical bytes control 
     ]);
     await addRecord(store, "session-b", 4, [{ bytes: PNG, declaredMime: "IMAGE/PNG" }]);
     await addRecord(store, "session-a", 7, [{ bytes: JPEG, declaredMime: "image/jpeg" }, { bytes: SVG, declaredMime: "image/svg+xml" }]);
+    const use = { descriptor: firstDescriptors[0], record_ordinal: 2, attachment_ordinal: 1 };
+    for (const [session, annotation] of [
+      ["session-b", use],
+      ["session-a", { ...use, descriptor: { ...use.descriptor } }],
+      ["session-a", { ...use, record_ordinal: 3 }],
+      ["session-a", { ...use, attachment_ordinal: 2 }],
+    ]) assert.throws(() => store.applyReadingAnnotations(session, [annotation]), { code: "ASSET_MANIFEST_ERROR" });
     const publication = await store.publish();
     const manifest = JSON.parse(publication.content);
     assert.equal(manifest.schema_version, 2);

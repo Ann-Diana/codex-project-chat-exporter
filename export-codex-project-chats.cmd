@@ -56,11 +56,7 @@ echo ============================
 echo.
 call :ask_export_options
 if errorlevel 1 goto menu
-if "%OUTPUT_DIR%"=="" (
-  "%NODE_EXE%" "%~dp0bin\export-codex-project-chats.mjs" --all %PROFILE_FLAG% %FORMAT_FLAG%
-) else (
-  "%NODE_EXE%" "%~dp0bin\export-codex-project-chats.mjs" --all %PROFILE_FLAG% %FORMAT_FLAG% --out "%OUTPUT_DIR%"
-)
+"%NODE_EXE%" "%~dp0scripts\windows-launcher.mjs" export-all
 set "COMMAND_ERROR=%ERRORLEVEL%"
 call :after_command %COMMAND_ERROR%
 goto menu
@@ -92,7 +88,7 @@ if errorlevel 2 (
 echo.
 set "PROJECT_FILTER="
 set /p PROJECT_FILTER=%PROJECT_PROMPT%
-if "%PROJECT_FILTER%"=="" (
+if not defined PROJECT_FILTER (
   echo.
   echo No project was entered. Nothing was exported.
   pause
@@ -100,11 +96,7 @@ if "%PROJECT_FILTER%"=="" (
 )
 call :ask_export_options
 if errorlevel 1 goto menu
-if "%OUTPUT_DIR%"=="" (
-  "%NODE_EXE%" "%~dp0bin\export-codex-project-chats.mjs" %PROJECT_OPTION% "%PROJECT_FILTER%" %PROFILE_FLAG% %FORMAT_FLAG%
-) else (
-  "%NODE_EXE%" "%~dp0bin\export-codex-project-chats.mjs" %PROJECT_OPTION% "%PROJECT_FILTER%" %PROFILE_FLAG% %FORMAT_FLAG% --out "%OUTPUT_DIR%"
-)
+"%NODE_EXE%" "%~dp0scripts\windows-launcher.mjs" export-project
 set "COMMAND_ERROR=%ERRORLEVEL%"
 call :after_command %COMMAND_ERROR%
 goto menu
@@ -124,15 +116,8 @@ cls
 echo Detected sessions
 echo =================
 echo.
-set "REPORT_FILE=%TEMP%\codex-project-chat-exporter-sessions.txt"
-"%NODE_EXE%" "%~dp0bin\export-codex-project-chats.mjs" --list-sessions > "%REPORT_FILE%" 2>&1
-set "COMMAND_ERROR=%ERRORLEVEL%"
-type "%REPORT_FILE%"
-echo.
-echo The same report is opening in Notepad:
-echo %REPORT_FILE%
-start "" notepad.exe "%REPORT_FILE%"
-if not "%COMMAND_ERROR%"=="0" echo The command did not complete successfully.
+"%NODE_EXE%" "%~dp0scripts\windows-launcher.mjs" report-sessions
+if errorlevel 1 echo The command did not complete successfully.
 echo.
 pause
 goto menu
@@ -142,15 +127,8 @@ cls
 echo Session detection diagnostics
 echo =============================
 echo.
-set "REPORT_FILE=%TEMP%\codex-project-chat-exporter-diagnostics.txt"
-"%NODE_EXE%" "%~dp0bin\export-codex-project-chats.mjs" --diagnose > "%REPORT_FILE%" 2>&1
-set "COMMAND_ERROR=%ERRORLEVEL%"
-type "%REPORT_FILE%"
-echo.
-echo The same report is opening in Notepad:
-echo %REPORT_FILE%
-start "" notepad.exe "%REPORT_FILE%"
-if not "%COMMAND_ERROR%"=="0" echo The command did not complete successfully.
+"%NODE_EXE%" "%~dp0scripts\windows-launcher.mjs" report-diagnostics
+if errorlevel 1 echo The command did not complete successfully.
 echo.
 pause
 goto menu

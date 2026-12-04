@@ -1,5 +1,9 @@
 import assert from "node:assert/strict";
 import test from "node:test";
+import fs from "node:fs/promises";
+import os from "node:os";
+import path from "node:path";
+import { streamSessionRecords } from "../lib/session-record-reader.mjs";
 import { extractReadingText, normalizeReadableMessageText, omitInternalMemoryCitations } from "../lib/reading-content.mjs";
 import { collectProjectableMessageAttachments } from "../lib/reading-asset-selection.mjs";
 
@@ -24,9 +28,13 @@ test("reading text extraction never coerces invalid fields of known text content
   }
 });
 
-test("reading projection treats Raw-only immediate content as opaque subtrees", () => {
-  const descriptor = (id) => ({ kind: "bounded-embedded-attachment", sourceSha256: id });
-  const image = (id) => ({ type: "input_image", image_url: descriptor(id) });
+test("reading projection treats Raw-only immediate content as opaque subtrees", async t => {
+  const temp = await fs.mkdtemp(path.join(os.tmpdir(), "model-descriptor-"));
+  t.after(() => fs.rm(temp, { recursive: true, force: true }));
+  const file = path.join(temp, "attachment.jsonl");
+  await fs.writeFile(file, JSON.stringify({ image: "data:image/png;base64,AA==" }));
+  const [record] = await Array.fromAsync(streamSessionRecords(file));
+  const image = () => ({ type: "input_image", image_url: record.attachments[0] });
   const rawOnlyParts = [
     { name: "invalid object with nested image", part: { type: "output_text", text: { nested: image("invalid-object") } } },
     { name: "invalid object with nested text", part: { type: "output_text", text: { nested: { type: "output_text", text: "RAW_ONLY_TEXT" } } } },

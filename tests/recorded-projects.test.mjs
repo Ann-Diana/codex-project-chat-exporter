@@ -6,7 +6,7 @@ import os from "node:os";
 import path from "node:path";
 import test from "node:test";
 import { promisify } from "node:util";
-import { exportArchive, readSessionDiscoveryMeta, recordedPathIdentity, sameRecordedPathIdentity } from "../bin/export-codex-project-chats.mjs";
+import { exportArchive, readSessionIndex, preflightRetryBase, readSessionDiscoveryMeta, recordedPathIdentity, sameRecordedPathIdentity } from "../bin/export-codex-project-chats.mjs";
 
 const execute = promisify(execFile);
 const oldPath = process.platform === "win32" ? "C:\\synthetic\\old-project" : "/synthetic/old-project";
@@ -554,4 +554,37 @@ test("an unsupported base volume fails before session content is opened", async 
     assert.equal(probes, 1);
     await assert.rejects(fs.access(path.dirname(outputDirectory)), { code: "ENOENT" });
   } finally { await fs.rm(temp, { recursive: true, force: true }); }
+});
+
+test("source children beginning with two literal dots remain protected before base probing", async t => {
+  const root = await fs.realpath(await fs.mkdtemp(path.join(os.tmpdir(), "source-boundary-")));
+  t.after(() => fs.rm(root, { recursive: true, force: true }));
+  const sessions = path.join(root, "sessions");
+  await fs.mkdir(sessions);
+  const target = path.join(sessions, "..draft", "out");
+  await assert.rejects(preflightRetryBase({ codexHome: root, scope: "all", outputDirectory: target }), { code: "OUTPUT_OVERLAPS_SOURCE" });
+  assert.deepEqual(await fs.readdir(sessions), []);
+  await preflightRetryBase({ codexHome: root, scope: "all", outputDirectory: path.join(root, "..outside") });
+});
+
+test("title index bounds physical bytes and retained fields across line endings and duplicate IDs", async t => {
+  const root = await fs.mkdtemp(path.join(os.tmpdir(), "bounded-title-index-"));
+  t.after(() => fs.rm(root, { recursive: true, force: true }));
+  const file = path.join(root, "index.jsonl");
+  const limits = { lineBytes: 96, idBytes: 8, titleBytes: 8, timestampBytes: 4, retainedBytes: 275 };
+  async function load(content, bounds = limits) {
+    await fs.writeFile(file, content);
+    return readSessionIndex(file, null, undefined, bounds);
+  }
+  const row = (id, thread_name, updated_at = "") => JSON.stringify({ id, thread_name, updated_at });
+  const records = await load([row("A","abc"), row("A","éééé"), row("B","value")].join("\r\n") + "\r" + row("A", "last"));
+  assert.equal(records.size, 2);
+  assert.equal(records.get("A").threadName, "last");
+  const tooLarge = { code: "SESSION_INDEX_LIMIT_EXCEEDED" };
+  for (const text of [row("A","ééééa"), row("longer-id",""), row("A","","12345"), " ".repeat(97), [row("A",""),row("B",""),row("C","")].join("\n")]) {
+    await assert.rejects(load(text), tooLarge);
+  }
+  assert.equal((await load(" ".repeat(96))).size, 0);
+  await assert.rejects(load(row("A", {})), { code: "SESSION_INDEX_INVALID_FIELD" });
+  await assert.rejects(load(" ".repeat(65536 * 2 + 1), { ...limits, lineBytes: 65536 * 2 }), tooLarge);
 });
