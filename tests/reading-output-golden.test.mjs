@@ -27,7 +27,7 @@ const profiles = ["complete", "readable", "source-snapshots"];
 const readerImplementations = Object.values(SESSION_READER_IMPLEMENTATION);
 
 test("the Assets column limits image previews and retains ordered links in their original context", async () => {
-  const temp = await fs.mkdtemp(path.join(os.tmpdir(), "codex-asset-preview-"));
+  const temp = await fs.realpath(await fs.mkdtemp(path.join(os.tmpdir(), "codex-asset-preview-")));
   try {
     const codexHome = path.join(temp, "source");
     const cases = await writePreviewFixture(codexHome);
