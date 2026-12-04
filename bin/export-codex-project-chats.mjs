@@ -1,11 +1,10 @@
 #!/usr/bin/env node
 import fs from "node:fs";
 import fsp from "node:fs/promises";
-import { createHash, randomUUID } from "node:crypto";
+import { createHash } from "node:crypto";
 import os from "node:os";
 import path from "node:path";
 import { performance } from "node:perf_hooks";
-import { Writable } from "node:stream";
 import { finished } from "node:stream/promises";
 import { fileURLToPath, pathToFileURL } from "node:url";
 
@@ -17,7 +16,6 @@ import {
   streamSessionRecords,
 } from "../lib/session-record-reader.mjs";
 import {
-  ASSET_EXTENSIONS,
   AssetStoreError,
   DeduplicatedAssetStore,
   probeHardLinkSupport,
@@ -48,16 +46,53 @@ import {
   formatModelHistory,
   normalizeModelHistory,
 } from "../lib/model-history.mjs";
-import { ExportCancellationError, throwIfAborted } from "../lib/export-abort.mjs";
+import { ExportCancellationError, throwIfExportAborted } from "../lib/export-abort.mjs";
 import {
   RolloutSourceError,
   createRolloutPrefixStream,
   createRolloutReadStream,
   isCompressedRolloutPath,
 } from "../lib/rollout-source.mjs";
+import { ExportError } from "../lib/export-error.mjs";
+import {
+  acquireExportLock,
+  assertPerformanceProfileSeparated,
+  assertSeparatedExportRoot,
+  createSourceProtection,
+  ensureSeparatedOutputDirectory,
+  inspectSeparatedPath,
+  isPathInside,
+  normalizePathForCompare,
+  probeExportBase,
+  releaseExportLock,
+  reliableFileIdentity,
+  reserveExportSubdirectory,
+  sameReliableFileIdentity,
+  sha256File,
+  toPosixPath,
+} from "../lib/path-safety.mjs";
+import {
+  ARCHIVE_FORMAT_VERSION,
+  ASSET_MANIFEST_PATH,
+  INCOMPLETE_MARKER_NAME,
+  assertGenerationDestinationWritable,
+  beginExportGeneration,
+  completeExportGeneration,
+  generationAbsolutePath,
+  generationPathKey,
+  isCanonicalIsoTimestamp,
+  isValidHistoryClosureSegment,
+  validatedGenerationRelativePath,
+} from "../lib/export-generation.mjs";
+import {
+  RAW_COPY_STATUS,
+  copyStableRawSnapshot,
+  createFileHandleWritable,
+  roundMs,
+  writeSeparatedOutputFile,
+} from "../lib/safe-publication.mjs";
 
 const VERSION = "0.4.0";
-const ARCHIVE_FORMAT_VERSION = 1;
 const EXPORT_PROFILE = Object.freeze({
   COMPLETE: "complete",
   READABLE: "readable",
@@ -68,13 +103,6 @@ const EXPORT_PROFILES = Object.freeze({
   [EXPORT_PROFILE.READABLE]: Object.freeze({ raw: false, markdown: true, html: true }),
   [EXPORT_PROFILE.SOURCE_SNAPSHOTS]: Object.freeze({ raw: true, markdown: false, html: true }),
 });
-const RAW_COPY_STATUS = Object.freeze({
-  VERIFIED_AT_EXPORT: "VERIFIED_AT_EXPORT",
-  NOT_INCLUDED: "NOT_INCLUDED",
-});
-const INCOMPLETE_MARKER_NAME = "EXPORT_INCOMPLETE.txt";
-const GENERATION_ROOT_FILES = Object.freeze(["manifest.json", "README.txt", "index.html", "index.md"]);
-const ASSET_MANIFEST_PATH = "assets/manifest.json";
 const ADDITIONAL_EXPORT_FORMATS = Object.freeze({ attachments: true });
 const MIRRORED_USER_EVENT_MAX_DELAY_MS = 100;
 const attachmentSequenceHashes = new WeakMap();
@@ -94,15 +122,6 @@ const cliArgv = process.argv.slice(2);
 const { args: cliArgs, error: argumentError } = parseCliInvocation(cliArgv);
 const toolRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 const isCli = process.argv[1] && import.meta.url === pathToFileURL(path.resolve(process.argv[1])).href;
-
-class ExportError extends Error {
-  constructor(code, message, details = {}) {
-    super(message);
-    this.name = "ExportError";
-    this.code = code;
-    if (details.relationStatus) this.relationStatus = details.relationStatus;
-  }
-}
 
 function cliUsageError(code, message) {
   const error = new Error(message);
@@ -178,7 +197,6 @@ function cliSuccessObject(args, result) {
     profile: result.exportProfile,
   };
 }
-
 
 function formatErrorWithHints(error) {
   const message = error?.message || String(error);
@@ -1077,10 +1095,6 @@ function parseArgs(argv) {
     catch { throw cliUsageError("CLI_UNSUPPORTED_VALUE", `Unsupported export format selection: ${parsed.format}`); }
   }
   return parsed;
-}
-
-function throwIfExportAborted(signal) {
-  throwIfAborted(signal, "export processing");
 }
 
 async function findJsonlFiles(root, signal) {
@@ -3325,387 +3339,12 @@ function extractCwdFromText(text) {
   return line ? line[1].trim() : "";
 }
 
-async function copyStableRawSnapshot(sourcePath, destinationPath, options = {}) {
-  const io = { copyOpenedFile: (source, destination, size) => copyOpenedFile(source, destination, size, options.abortSignal), hashFile: (file) => sha256File(file, options.abortSignal), link: fsp.link, lstat: fsp.lstat, open: fsp.open, realpath: fsp.realpath, rename: fsp.rename, rm: fsp.rm, stat: fsp.stat, statIdentity: (file) => fsp.stat(file, { bigint: true }), ...options.io };
-  const maxAttempts = Math.max(1, options.maxAttempts || 3);
-  const diagnostic = typeof options.diagnostic === "function" ? options.diagnostic : () => {};
-  const diagnosticContext = options.diagnosticContext || {};
-  throwIfExportAborted(options.abortSignal);
-  const sourceIdentity = await inspectSeparatedPath(sourcePath, { io, requireRegularFile: true, requireReliableIdentity: true });
-  await assertSnapshotDestinationSeparated(sourceIdentity, destinationPath, io);
-  const generationDestination = options.generation ? await assertGenerationDestinationWritable(destinationPath, options.generation) : null;
-  await fsp.mkdir(path.dirname(destinationPath), { recursive: true });
-  let lastReason = "source changed during export";
-  let routingSnapshotReusable = isStableRoutingSnapshot(options.routingSnapshot);
-
-  for (let attempt = 1; attempt <= maxAttempts; attempt += 1) {
-    throwIfExportAborted(options.abortSignal);
-    options.profiler?.recordSnapshotAttempt(options.profileSession);
-    const attemptStartedAt = performance.now();
-    diagnostic("snapshot_attempt_start", { ...diagnosticContext, attempt });
-    const temporaryPath = options.makeTemporaryPath
-      ? options.makeTemporaryPath({ destinationPath, attempt })
-      : `${destinationPath}.partial-${process.pid}-${attempt}-${randomUUID()}`;
-    let published = false;
-    let temporaryOwned = false;
-    let previousDestination = null;
-    let publishedIdentity = null;
-    let destinationCompromised = false;
-    await assertSnapshotTemporarySeparated(sourceIdentity, destinationPath, temporaryPath, io);
-    try {
-      const before = await timedSnapshotStat(sourcePath, "source_before_copy", attempt);
-      if (before.identity !== sourceIdentity.identity) throw new ExportError("UNSAFE_EXPORT_PATH", "The source session identity changed before snapshot copying");
-      let sourceSha256 = "";
-      let sourceHashBasis = "FALLBACK";
-      if (routingSnapshotReusable && routingSnapshotMatches(options.routingSnapshot, before)) {
-        sourceSha256 = options.routingSnapshot.sha256;
-        sourceHashBasis = "ROUTING";
-        diagnostic("source_hash_reused", { ...diagnosticContext, attempt, bytes: before.size });
-      } else {
-        const sourceHashBefore = await timedSnapshotStat(sourcePath, "source_before_hash", attempt);
-        const sourceHashStart = performance.now();
-        diagnostic("source_hash_start", { ...diagnosticContext, attempt, stage: "fallback" });
-        sourceSha256 = await io.hashFile(sourcePath);
-        throwIfExportAborted(options.abortSignal);
-        const sourceHashMs = performance.now() - sourceHashStart;
-        diagnostic("source_hash_end", { ...diagnosticContext, attempt, stage: "fallback", duration_ms: roundMs(sourceHashMs), bytes: sourceHashBefore.size });
-        options.profiler?.addPhase("source_hashing", sourceHashMs, sourceHashBefore.size, 0);
-        options.profiler?.recordSession(options.profileSession, "source_hash_ms", sourceHashMs, sourceHashBefore.size, 0);
-        const sourceHashAfter = await timedSnapshotStat(sourcePath, "source_after_hash", attempt);
-        if (sourceHashBefore.identity !== sourceIdentity.identity || sourceHashAfter.identity !== sourceIdentity.identity || !sameFileVersion(sourceHashBefore, sourceHashAfter) || !sameFileVersion(before, sourceHashAfter)) {
-          lastReason = "source size or modification time changed while calculating its hash";
-          routingSnapshotReusable = false;
-          diagnostic("snapshot_attempt_end", { ...diagnosticContext, attempt, status: "RETRY", reason: "SOURCE_CHANGED", duration_ms: roundMs(performance.now() - attemptStartedAt) });
-          if (attempt < maxAttempts) options.profiler?.recordSnapshotRetryCount(1);
-          continue;
-        }
-      }
-      if (options.requiredSourceSha256 && sourceSha256 !== options.requiredSourceSha256) {
-        throw new ExportError("SOURCE_CHANGED_DURING_EXPORT", "The selected session changed after the project inventory was read; select it again");
-      }
-      if (options.beforeCopy) await options.beforeCopy({ attempt, sourcePath, temporaryPath, sourceHashBasis });
-      throwIfExportAborted(options.abortSignal);
-      const copyStart = performance.now();
-      diagnostic("snapshot_copy_start", { ...diagnosticContext, attempt });
-      let sourceHandle;
-      let temporaryHandle;
-      try {
-        sourceHandle = await io.open(sourcePath, "r");
-        const openedSourceStat = await sourceHandle.stat({ bigint: true });
-        if (!openedSourceStat.isFile() || reliableFileIdentity(openedSourceStat) !== sourceIdentity.identity) {
-          throw new ExportError("UNSAFE_EXPORT_PATH", "The opened source session does not match the validated source file");
-        }
-        temporaryHandle = await io.open(temporaryPath, "wx");
-        const openedTemporaryStat = await temporaryHandle.stat({ bigint: true });
-        if (!openedTemporaryStat.isFile()) throw new ExportError("UNSAFE_EXPORT_PATH", `Expected a regular raw snapshot temporary file: ${path.basename(temporaryPath)}`);
-        const openedTemporaryIdentity = reliableFileIdentity(openedTemporaryStat);
-        if (!openedTemporaryIdentity) throw new ExportError("UNSAFE_EXPORT_PATH", `Reliable file identity is unavailable for ${path.basename(temporaryPath)}`);
-        if (openedTemporaryIdentity === sourceIdentity.identity) throw new ExportError("OUTPUT_OVERLAPS_SOURCE", "Raw temporary file aliases its source session file");
-        temporaryOwned = { path: temporaryPath, identity: { identity: openedTemporaryIdentity } };
-        await io.copyOpenedFile(sourceHandle, temporaryHandle, before.size);
-        throwIfExportAborted(options.abortSignal);
-        const writtenTemporaryStat = await temporaryHandle.stat({ bigint: true });
-        if (reliableFileIdentity(writtenTemporaryStat) !== openedTemporaryIdentity) {
-          throw new ExportError("UNSAFE_EXPORT_PATH", `Raw temporary file identity changed while copying: ${path.basename(temporaryPath)}`);
-        }
-      } finally {
-        await temporaryHandle?.close().catch(() => {});
-        await sourceHandle?.close().catch(() => {});
-      }
-      const copiedIdentity = await inspectSeparatedPath(temporaryPath, { io, requireRegularFile: true, requireReliableIdentity: true });
-      if (!sameReliableFileIdentity(temporaryOwned?.identity, copiedIdentity)) {
-        temporaryOwned = null;
-        throw new ExportError("UNSAFE_EXPORT_PATH", `Raw temporary file was replaced after copying: ${path.basename(temporaryPath)}`);
-      }
-      assertDistinctPathIdentity(sourceIdentity, copiedIdentity, "Raw temporary file aliases its source session file");
-      const copiedStat = await timedSnapshotStat(temporaryPath, "temporary_after_copy", attempt);
-      const copyMs = performance.now() - copyStart;
-      diagnostic("snapshot_copy_end", { ...diagnosticContext, attempt, duration_ms: roundMs(copyMs), bytes: copiedStat.size });
-      options.profiler?.addPhase("raw_snapshot_copy", copyMs, before.size, copiedStat.size);
-      options.profiler?.recordSession(options.profileSession, "raw_copy_ms", copyMs, before.size, copiedStat.size);
-      if (options.afterCopy) await options.afterCopy({ attempt, sourcePath, temporaryPath });
-      const afterCopy = await timedSnapshotStat(sourcePath, "source_after_copy", attempt);
-      const stableMetadata = afterCopy.identity === sourceIdentity.identity && sameFileVersion(before, afterCopy) && copiedStat.size === before.size;
-      if (stableMetadata) {
-        if (options.beforeExportVerification) await options.beforeExportVerification({ attempt, sourcePath, temporaryPath });
-        const publicationCandidate = await inspectSeparatedPath(temporaryPath, { io, requireRegularFile: true, requireReliableIdentity: true });
-        if (!sameReliableFileIdentity(temporaryOwned?.identity, publicationCandidate)) {
-          temporaryOwned = null;
-          throw new ExportError("UNSAFE_EXPORT_PATH", `Raw temporary file was replaced before publication: ${path.basename(temporaryPath)}`);
-        }
-        assertDistinctPathIdentity(sourceIdentity, publicationCandidate, "Raw temporary file aliases its source session file");
-        if (options.generation) {
-          const currentDestination = await inspectSeparatedPath(destinationPath, { allowMissing: true, io, rejectAliases: true, requireRegularFile: true, requireReliableIdentity: true });
-          if (generationDestination.exists !== currentDestination.exists || (generationDestination.exists && !sameReliableFileIdentity(generationDestination, currentDestination))) {
-            throw new ExportError("UNSAFE_EXPORT_PATH", `Raw destination changed before reuse verification: ${path.basename(destinationPath)}`);
-          }
-          if (currentDestination.exists) {
-            assertDistinctPathIdentity(sourceIdentity, currentDestination, "Existing Raw destination aliases its source session file");
-            const exportedBeforeVerification = await timedSnapshotStat(destinationPath, "published_before_verification", attempt);
-            if (exportedBeforeVerification.identity !== currentDestination.identity) {
-              throw new ExportError("UNSAFE_EXPORT_PATH", `Existing Raw destination changed before verification: ${path.basename(destinationPath)}`);
-            }
-            const exportHashStart = performance.now();
-            const exportHashStage = options.verifyPublishedSnapshot ? "snapshot_parse" : "snapshot";
-            diagnostic("export_hash_start", { ...diagnosticContext, attempt, stage: exportHashStage });
-            let verification;
-            try {
-              verification = options.verifyPublishedSnapshot
-                ? await options.verifyPublishedSnapshot(destinationPath)
-                : { sha256: await io.hashFile(destinationPath), sizeBytes: exportedBeforeVerification.size, stable: true, value: null };
-            } catch (error) {
-              throw new ExportError("EXPORT_DESTINATION_COLLISION", `Refusing to replace an existing Raw file that cannot be verified as the stable source: ${path.basename(destinationPath)}`);
-            }
-            const exportHashMs = performance.now() - exportHashStart;
-            diagnostic("export_hash_end", { ...diagnosticContext, attempt, stage: exportHashStage, duration_ms: roundMs(exportHashMs), bytes: verification.sizeBytes ?? exportedBeforeVerification.size });
-            if (!options.verifyPublishedSnapshot) {
-              options.profiler?.addPhase("export_hashing", exportHashMs, exportedBeforeVerification.size, 0);
-              options.profiler?.recordSession(options.profileSession, "snapshot_hash_ms", exportHashMs, exportedBeforeVerification.size, 0);
-            }
-            const exportedAfterVerification = await timedSnapshotStat(destinationPath, "published_after_verification", attempt);
-            if (exportedAfterVerification.identity !== currentDestination.identity) {
-              throw new ExportError("UNSAFE_EXPORT_PATH", `Existing Raw destination changed during verification: ${path.basename(destinationPath)}`);
-            }
-            const exportedStable = verification.stable !== false && sameFileVersion(exportedBeforeVerification, exportedAfterVerification);
-            if (!exportedStable || verification.sizeBytes !== before.size || verification.sha256 !== sourceSha256) {
-              throw new ExportError("EXPORT_DESTINATION_COLLISION", `Refusing to replace an existing Raw file whose bytes do not match the stable source: ${path.basename(destinationPath)}`);
-            }
-            await removeOwnedTemporary(temporaryOwned, io);
-            temporaryOwned = null;
-            const previousSession = previousRawSession(options.generation, destinationPath);
-            const verifiedAt = previousSession?.raw_sha256 === verification.sha256 && isCanonicalIsoTimestamp(previousSession.raw_verified_at)
-              ? previousSession.raw_verified_at
-              : new Date().toISOString();
-            diagnostic("snapshot_attempt_end", { ...diagnosticContext, attempt, status: "STABLE", duration_ms: roundMs(performance.now() - attemptStartedAt) });
-            return {
-              sha256: verification.sha256,
-              sizeBytes: exportedAfterVerification.size,
-              sourceAfterMtimeMs: afterCopy.mtimeMs,
-              sourceAfterSizeBytes: afterCopy.size,
-              sourceBeforeMtimeMs: before.mtimeMs,
-              sourceBeforeSizeBytes: before.size,
-              attempts: attempt,
-              sourceHashBasis,
-              verificationValue: verification.value || null,
-              copyStatus: RAW_COPY_STATUS.VERIFIED_AT_EXPORT,
-              verifiedAt,
-            };
-          }
-        }
-        const runOwnedIdentity = temporaryOwned.identity;
-        if (options.generation) {
-          await io.link(temporaryPath, destinationPath);
-        } else {
-          previousDestination = await moveExistingDestinationAside(sourceIdentity, destinationPath, io);
-          await io.rename(temporaryPath, destinationPath);
-          temporaryOwned = null;
-        }
-        publishedIdentity = await inspectSeparatedPath(destinationPath, { io, requireRegularFile: true, requireReliableIdentity: true });
-        if (!sameReliableFileIdentity(runOwnedIdentity, publishedIdentity)) {
-          destinationCompromised = true;
-          publishedIdentity = null;
-          throw new ExportError("UNSAFE_EXPORT_PATH", `Published Raw destination was replaced during publication: ${path.basename(destinationPath)}`);
-        }
-        assertDistinctPathIdentity(sourceIdentity, publishedIdentity, "Published Raw destination aliases its source session file");
-        if (options.generation) {
-          await removeOwnedTemporary(temporaryOwned, io);
-          temporaryOwned = null;
-        }
-        published = true;
-        const exportedBeforeVerification = await timedSnapshotStat(destinationPath, "published_before_verification", attempt);
-        if (exportedBeforeVerification.identity !== publishedIdentity.identity) {
-          destinationCompromised = true;
-          published = false;
-          publishedIdentity = null;
-          throw new ExportError("UNSAFE_EXPORT_PATH", `Published Raw destination changed before verification: ${path.basename(destinationPath)}`);
-        }
-        const exportHashStart = performance.now();
-        const exportHashStage = options.verifyPublishedSnapshot ? "snapshot_parse" : "snapshot";
-        diagnostic("export_hash_start", { ...diagnosticContext, attempt, stage: exportHashStage });
-        const verification = options.verifyPublishedSnapshot
-          ? await options.verifyPublishedSnapshot(destinationPath)
-          : { sha256: await io.hashFile(destinationPath), sizeBytes: exportedBeforeVerification.size, stable: true, value: null };
-        const exportHashMs = performance.now() - exportHashStart;
-        diagnostic("export_hash_end", { ...diagnosticContext, attempt, stage: exportHashStage, duration_ms: roundMs(exportHashMs), bytes: verification.sizeBytes ?? exportedBeforeVerification.size });
-        if (!options.verifyPublishedSnapshot) {
-          options.profiler?.addPhase("export_hashing", exportHashMs, exportedBeforeVerification.size, 0);
-          options.profiler?.recordSession(options.profileSession, "snapshot_hash_ms", exportHashMs, exportedBeforeVerification.size, 0);
-        }
-        const exportedAfterVerification = await timedSnapshotStat(destinationPath, "published_after_verification", attempt);
-        if (exportedAfterVerification.identity !== publishedIdentity.identity) {
-          destinationCompromised = true;
-          published = false;
-          publishedIdentity = null;
-          throw new ExportError("UNSAFE_EXPORT_PATH", `Published Raw destination changed during verification: ${path.basename(destinationPath)}`);
-        }
-        const exportedStable = verification.stable !== false && sameFileVersion(exportedBeforeVerification, exportedAfterVerification);
-        if (exportedStable && verification.sizeBytes === before.size && verification.sha256 === sourceSha256) {
-          await removeOwnedTemporary(previousDestination, io);
-          previousDestination = null;
-          diagnostic("snapshot_attempt_end", { ...diagnosticContext, attempt, status: "STABLE", duration_ms: roundMs(performance.now() - attemptStartedAt) });
-          return {
-            sha256: verification.sha256,
-            sizeBytes: exportedAfterVerification.size,
-            sourceAfterMtimeMs: afterCopy.mtimeMs,
-            sourceAfterSizeBytes: afterCopy.size,
-            sourceBeforeMtimeMs: before.mtimeMs,
-            sourceBeforeSizeBytes: before.size,
-            attempts: attempt,
-            sourceHashBasis,
-            verificationValue: verification.value || null,
-            copyStatus: RAW_COPY_STATUS.VERIFIED_AT_EXPORT,
-            verifiedAt: new Date().toISOString(),
-          };
-        }
-        lastReason = exportedStable ? "published bytes differ from the stable source hash" : "published snapshot changed while it was verified";
-        routingSnapshotReusable = false;
-        diagnostic("snapshot_attempt_end", { ...diagnosticContext, attempt, status: "RETRY", reason: exportedStable ? "HASH_MISMATCH" : "EXPORT_CHANGED", duration_ms: roundMs(performance.now() - attemptStartedAt) });
-        await rollbackPublishedDestination(destinationPath, publishedIdentity, previousDestination, io);
-        previousDestination = null;
-        published = false;
-      } else {
-        lastReason = copiedStat.size === before.size ? "source size or modification time changed" : "copied snapshot size differs from the source";
-        routingSnapshotReusable = false;
-        diagnostic("snapshot_attempt_end", { ...diagnosticContext, attempt, status: "RETRY", reason: copiedStat.size === before.size ? "SOURCE_CHANGED" : "COPY_INCOMPLETE", duration_ms: roundMs(performance.now() - attemptStartedAt) });
-      }
-    } catch (error) {
-      diagnostic("snapshot_attempt_end", { ...diagnosticContext, attempt, status: "ERROR", error_code: error?.code || "UNKNOWN", duration_ms: roundMs(performance.now() - attemptStartedAt) });
-      if (published) {
-        try {
-          await rollbackPublishedDestination(destinationPath, publishedIdentity, previousDestination, io);
-          previousDestination = null;
-        } catch (rollbackError) {
-          throw new ExportError("UNSAFE_EXPORT_PATH", `Could not safely roll back the published raw snapshot: ${rollbackError?.message || rollbackError}`);
-        }
-      }
-      if (destinationCompromised) {
-        throw new ExportError("UNSAFE_EXPORT_PATH", `The Raw destination changed during publication and was left untouched for manual inspection: ${path.basename(destinationPath)}`);
-      }
-      if (temporaryOwned) await removeOwnedTemporary(temporaryOwned, io);
-      if (previousDestination) await restorePreviousDestination(destinationPath, previousDestination, io);
-      if (error instanceof ExportError || error?.code === "EXPORT_CANCELLED") throw error;
-      if (["EACCES", "EBUSY", "EPERM"].includes(error?.code)) throw new ExportError("SOURCE_SNAPSHOT_LOCKED", `Could not create a stable raw snapshot because the source file is locked or inaccessible: ${path.basename(sourcePath)}`);
-      throw new ExportError("SOURCE_SNAPSHOT_FAILED", `Could not create a stable raw snapshot for ${path.basename(sourcePath)}: ${error?.message || error}`);
-    }
-    if (temporaryOwned) await removeOwnedTemporary(temporaryOwned, io);
-    if (attempt < maxAttempts) options.profiler?.recordSnapshotRetryCount(1);
-  }
-
-  throw new ExportError("SOURCE_CHANGED_DURING_EXPORT", `Could not create a stable raw snapshot because ${lastReason}: ${path.basename(sourcePath)}`);
-
-  async function timedSnapshotStat(file, checkpoint, attempt) {
-    throwIfExportAborted(options.abortSignal);
-    const startedAt = performance.now();
-    const [stat, identityStat] = await Promise.all([io.stat(file), io.statIdentity(file)]);
-    const durationMs = performance.now() - startedAt;
-    options.profiler?.addPhase("snapshot_stability_checks", durationMs);
-    options.profiler?.recordSession(options.profileSession, "snapshot_stability_check_ms", durationMs);
-    diagnostic("snapshot_stability_check", { ...diagnosticContext, attempt, checkpoint, duration_ms: roundMs(durationMs), size_bytes: stat.size });
-    return { identity: reliableFileIdentity(identityStat), mtimeMs: stat.mtimeMs, size: stat.size };
-  }
-}
-
-async function copyOpenedFile(sourceHandle, destinationHandle, expectedSize, abortSignal = undefined) {
-  const buffer = Buffer.allocUnsafe(1024 * 1024);
-  let position = 0;
-  while (position < expectedSize) {
-    throwIfExportAborted(abortSignal);
-    const requested = Math.min(buffer.length, expectedSize - position);
-    const { bytesRead } = await sourceHandle.read(buffer, 0, requested, position);
-    if (bytesRead === 0) break;
-    let written = 0;
-    while (written < bytesRead) {
-      throwIfExportAborted(abortSignal);
-      const result = await destinationHandle.write(buffer, written, bytesRead - written, position + written);
-      if (result.bytesWritten === 0) throw new Error("Could not write the complete raw snapshot temporary file");
-      written += result.bytesWritten;
-    }
-    position += bytesRead;
-  }
-  if (position !== expectedSize) throw new Error("Copied raw snapshot size differs from the validated source size");
-}
-
-function isStableRoutingSnapshot(snapshot) {
-  return Boolean(snapshot?.stable
-    && snapshot.sha256
-    && Number.isFinite(snapshot.beforeSizeBytes)
-    && Number.isFinite(snapshot.beforeMtimeMs)
-    && snapshot.beforeSizeBytes === snapshot.afterSizeBytes
-    && snapshot.beforeMtimeMs === snapshot.afterMtimeMs);
-}
-
-function routingSnapshotMatches(snapshot, stat) {
-  return isStableRoutingSnapshot(snapshot)
-    && snapshot.afterSizeBytes === stat.size
-    && snapshot.afterMtimeMs === stat.mtimeMs;
-}
-
-function sameFileVersion(left, right) {
-  return left.size === right.size && left.mtimeMs === right.mtimeMs;
-}
-
 function parseCliInvocation(argv) {
   try {
     return { args: parseArgs(argv), error: null };
   } catch (error) {
     return { args: {}, error };
   }
-}
-
-async function acquireExportLock(outputRoot, sourceProtection) {
-  const lockPath = path.join(outputRoot, ".codex-export.lock");
-  await assertSeparatedOutputPath(lockPath, sourceProtection, { allowMissing: true });
-  let handle;
-  try {
-    handle = await fsp.open(lockPath, "wx");
-    await handle.writeFile(`${JSON.stringify({ pid: process.pid, started_at: new Date().toISOString() })}\n`, "utf8");
-  } catch (error) {
-    await handle?.close().catch(() => {});
-    if (error?.code === "EEXIST") throw new ExportError("EXPORT_ALREADY_RUNNING", `Another export is already using the output folder: ${path.basename(outputRoot)}`);
-    throw new ExportError("EXPORT_LOCK_FAILED", `Could not lock the output folder: ${error?.message || error}`);
-  }
-  await handle.close();
-  const identity = await inspectSeparatedPath(lockPath, { requireRegularFile: true, requireReliableIdentity: true });
-  return { path: lockPath, identity };
-}
-
-async function releaseExportLock(lock) {
-  await removeOwnedTemporary(lock, { lstat: fsp.lstat, realpath: fsp.realpath, rm: fsp.rm, stat: fsp.stat });
-}
-
-async function createSourceProtection(files, locations, protectedInputPaths = [], abortSignal = undefined) {
-  const rootCanonicalPaths = new Set();
-  const fileCanonicalPaths = new Set();
-  const fileIdentities = new Set();
-  for (const location of locations) {
-    throwIfExportAborted(abortSignal);
-    const root = await inspectSeparatedPath(location.root, { requireDirectory: true });
-    rootCanonicalPaths.add(normalizePathForCompare(root.canonicalPath));
-  }
-  for (const entry of files) {
-    throwIfExportAborted(abortSignal);
-    const source = await inspectSeparatedPath(entry.file, { requireRegularFile: true, requireReliableIdentity: true });
-    fileCanonicalPaths.add(normalizePathForCompare(source.canonicalPath));
-    fileIdentities.add(source.identity);
-  }
-  for (const protectedInputPath of protectedInputPaths) {
-    throwIfExportAborted(abortSignal);
-    const input = await inspectSeparatedPath(protectedInputPath, { allowMissing: true, requireRegularFile: true, requireReliableIdentity: true });
-    fileCanonicalPaths.add(normalizePathForCompare(input.canonicalPath));
-    if (input.identity) fileIdentities.add(input.identity);
-  }
-  return Object.freeze({ rootCanonicalPaths, fileCanonicalPaths, fileIdentities });
-}
-
-async function inspectExportBase(base, sourceProtection, context) {
-  const sourceRoots = [context.sessionsDir, context.archivedSessionsDir];
-  const before = await inspectSeparatedPath(base, { allowMissing: true, rejectAliases: true });
-  assertSeparatedFromSources(before, sourceProtection, { rejectSourceDescendants: false });
-  if (isPathInside(before.canonicalPath, context.sessionIndexPath) || sourceRoots.some(root => isPathInside(before.canonicalPath, root))) {
-    throw new ExportError("OUTPUT_OVERLAPS_SOURCE", "The export base folder is inside a session source");
-  }
-  if (before.exists && !before.stat.isDirectory()) throw new ExportError("EXPORT_BASE_UNAVAILABLE", "The selected export base is a file");
-  return before;
 }
 
 // The adapter rechecks its previous source binding before calling exportArchive.
@@ -3716,87 +3355,6 @@ async function preflightRetryBase(options) {
   const locations = [context.sessionsDir, context.archivedSessionsDir].filter(root => fs.existsSync(root)).map(root => ({ root }));
   const protection = await createSourceProtection([], locations, [context.sessionIndexPath], options.abortSignal);
   await probeExportBase(context.outputDir, protection, context);
-}
-
-async function probeExportBase(base, sourceProtection, context) {
-  let candidate = await inspectExportBase(base, sourceProtection, context);
-  // Probe the destination volume without creating the chosen base or claiming a child.
-  while (!candidate.exists) {
-    candidate = await inspectSeparatedPath(path.dirname(candidate.absolutePath), { allowMissing: true, rejectAliases: true });
-  }
-  await probeHardLinkSupport(candidate.canonicalPath, { io: context.assetStoreOptions.basePreflightIo, abortSignal: context.abortSignal });
-}
-
-async function reserveExportSubdirectory(base, sourceProtection, context) {
-  const { abortSignal, sessionsDir, archivedSessionsDir } = context;
-  const sourceRoots = [sessionsDir, archivedSessionsDir];
-  const before = await inspectExportBase(base, sourceProtection, context);
-  throwIfExportAborted(abortSignal);
-  const parent = await ensureSeparatedOutputDirectory(base, sourceProtection, { rejectSourceDescendants: false });
-  if (before.exists && !sameReliableFileIdentity(before, parent)) throw new ExportError("UNSAFE_EXPORT_PATH", "The export base folder changed during validation");
-  const date = new Date();
-  const pad = value => String(value).padStart(2, "0");
-  const day = [date.getFullYear(), pad(date.getMonth() + 1), pad(date.getDate())].join("-");
-  const time = [date.getHours(), date.getMinutes(), date.getSeconds()].map(pad).join("-");
-  const stem = 'Codex-Export_' + day + '_' + time;
-  let name = stem;
-  while (true) {
-    const currentParent = await inspectSeparatedPath(base, { rejectAliases: true, requireDirectory: true, requireReliableIdentity: true });
-    if (!sameReliableFileIdentity(currentParent, parent)) throw new ExportError("UNSAFE_EXPORT_PATH", "The export base folder changed before use");
-    const candidate = path.join(parent.canonicalPath, name);
-    assertSeparatedFromSources({ canonicalPath: candidate }, sourceProtection);
-    if (sourceRoots.some(root => pathsOverlap(candidate, root))) throw new ExportError("OUTPUT_OVERLAPS_SOURCE", "The new export folder overlaps a session source");
-    throwIfExportAborted(abortSignal);
-    try {
-      // Non-recursive mkdir claims a new name atomically across exporter processes.
-      await fsp.mkdir(candidate);
-    } catch (error) {
-      if (error?.code !== "EEXIST") throw error;
-      name = stem + "-" + randomUUID();
-      continue;
-    }
-    const created = await inspectSeparatedPath(candidate, { rejectAliases: true, requireDirectory: true, requireReliableIdentity: true });
-    assertSeparatedFromSources(created, sourceProtection);
-    return created;
-  }
-}
-
-async function ensureSeparatedOutputDirectory(directoryPath, sourceProtection, options = {}) {
-  const candidate = await inspectSeparatedPath(directoryPath, { allowMissing: true, rejectAliases: true });
-  assertSeparatedFromSources(candidate, sourceProtection, options);
-  await fsp.mkdir(directoryPath, { recursive: true });
-  const created = await inspectSeparatedPath(directoryPath, { rejectAliases: true, requireDirectory: true });
-  assertSeparatedFromSources(created, sourceProtection, options);
-  return created;
-}
-
-async function assertSeparatedOutputPath(candidatePath, sourceProtection, options = {}) {
-  const parent = await inspectSeparatedPath(path.dirname(candidatePath), { rejectAliases: true, requireDirectory: true });
-  assertSeparatedFromSources(parent, sourceProtection, { rejectSourceDescendants: false });
-  const candidate = await inspectSeparatedPath(candidatePath, { allowMissing: options.allowMissing === true, rejectAliases: true, requireRegularFile: options.requireRegularFile === true, requireReliableIdentity: options.requireReliableIdentity === true });
-  assertSeparatedFromSources(candidate, sourceProtection);
-  return candidate;
-}
-
-function assertSeparatedFromSources(candidate, sourceProtection, options = {}) {
-  const canonicalKey = normalizePathForCompare(candidate.canonicalPath);
-  if (sourceProtection.fileCanonicalPaths.has(canonicalKey) || (candidate.identity && sourceProtection.fileIdentities.has(candidate.identity))) {
-    throw new ExportError("OUTPUT_OVERLAPS_SOURCE", `Refusing to write an export file that aliases a protected Codex input: ${path.basename(candidate.absolutePath)}`);
-  }
-  for (const sourceRoot of sourceProtection.rootCanonicalPaths) {
-    const insideSource = isPathInside(candidate.canonicalPath, sourceRoot);
-    const containsSource = options.rejectSourceDescendants !== false && isPathInside(sourceRoot, candidate.canonicalPath);
-    if (insideSource || containsSource) throw new ExportError("OUTPUT_OVERLAPS_SOURCE", `Refusing to write inside or above a Codex session source folder: ${path.basename(candidate.absolutePath)}`);
-  }
-}
-
-function createFileHandleWritable(handle) {
-  return new Writable({
-    write(chunk, encoding, callback) {
-      const bytes = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk, encoding);
-      writeCompleteBuffer(handle, bytes).then(() => callback(), callback);
-    },
-  });
 }
 
 function readTopLevelJsonEventTypePrefix(line) {
@@ -3825,708 +3383,10 @@ function readTopLevelJsonEventTypePrefix(line) {
   return { status: "UNCERTAIN", value: "" };
 }
 
-async function writeCompleteBuffer(handle, bytes) {
-  let offset = 0;
-  while (offset < bytes.length) {
-    const { bytesWritten } = await handle.write(bytes, offset, bytes.length - offset, null);
-    if (!Number.isSafeInteger(bytesWritten) || bytesWritten <= 0) throw new ExportError("EXPORT_WRITE_FAILED", "PDF stream made no progress while writing its temporary file");
-    offset += bytesWritten;
-  }
-}
-
-async function writeSeparatedOutputFile(destinationPath, sourceProtection, writer, generation = null) {
-  throwIfExportAborted(generation?.abortSignal);
-  const generationDestination = generation ? await assertGenerationDestinationWritable(destinationPath, generation) : null;
-  const destinationBefore = await assertSeparatedOutputPath(destinationPath, sourceProtection, { allowMissing: true, requireRegularFile: true, requireReliableIdentity: true });
-  const temporaryPath = `${destinationPath}.partial-${process.pid}-${randomUUID()}`;
-  await assertSeparatedOutputPath(temporaryPath, sourceProtection, { allowMissing: true });
-  let handle;
-  let temporaryOwned = null;
-  let previousDestination = null;
-  let publishedIdentity = null;
-  try {
-    handle = await fsp.open(temporaryPath, "wx");
-    const openedStat = await handle.stat({ bigint: true });
-    if (!openedStat.isFile()) throw new ExportError("UNSAFE_EXPORT_PATH", `Expected a regular export file: ${path.basename(destinationPath)}`);
-    const openedIdentity = reliableFileIdentity(openedStat);
-    if (!openedIdentity) throw new ExportError("UNSAFE_EXPORT_PATH", `Reliable file identity is unavailable for ${path.basename(temporaryPath)}`);
-    temporaryOwned = { path: temporaryPath, identity: { identity: openedIdentity } };
-    await writer(handle, temporaryPath);
-    throwIfExportAborted(generation?.abortSignal);
-    const writtenStat = await handle.stat({ bigint: true });
-    if (reliableFileIdentity(writtenStat) !== openedIdentity) throw new ExportError("UNSAFE_EXPORT_PATH", `Export destination identity changed while writing: ${path.basename(destinationPath)}`);
-    await handle.close();
-    handle = null;
-    const temporary = await assertSeparatedOutputPath(temporaryPath, sourceProtection, { requireRegularFile: true, requireReliableIdentity: true });
-    if (temporary.identity !== openedIdentity) throw new ExportError("UNSAFE_EXPORT_PATH", `Temporary export file was replaced before publication: ${path.basename(destinationPath)}`);
-    temporaryOwned = { path: temporaryPath, identity: temporary };
-    const currentDestination = await assertSeparatedOutputPath(destinationPath, sourceProtection, { allowMissing: true, requireRegularFile: true, requireReliableIdentity: true });
-    throwIfExportAborted(generation?.abortSignal);
-    if (destinationBefore.exists !== currentDestination.exists || (destinationBefore.exists && !sameReliableFileIdentity(destinationBefore, currentDestination))) {
-      throw new ExportError("UNSAFE_EXPORT_PATH", `Export destination changed before publication: ${path.basename(destinationPath)}`);
-    }
-    if (generation && currentDestination.exists) {
-      if (!generationDestination.exists || !sameReliableFileIdentity(generationDestination, currentDestination)) {
-        throw new ExportError("UNSAFE_EXPORT_PATH", `Export destination changed before reuse verification: ${path.basename(destinationPath)}`);
-      }
-      const identical = await filesHaveIdenticalVerifiedBytes(temporaryPath, temporary, destinationPath, currentDestination, sourceProtection);
-      if (!identical) throw new ExportError("EXPORT_DESTINATION_COLLISION", `Refusing to replace an existing export file whose bytes differ: ${path.basename(destinationPath)}`);
-      await removeOwnedTemporary(temporaryOwned, { lstat: fsp.lstat, realpath: fsp.realpath, rm: fsp.rm, stat: fsp.stat });
-      temporaryOwned = null;
-      return;
-    }
-    if (!generation) previousDestination = await moveExistingOutputAside(destinationPath, currentDestination, sourceProtection);
-    throwIfExportAborted(generation?.abortSignal);
-    await fsp.link(temporaryPath, destinationPath);
-    publishedIdentity = await assertSeparatedOutputPath(destinationPath, sourceProtection, { requireRegularFile: true, requireReliableIdentity: true });
-    if (publishedIdentity.identity !== openedIdentity) throw new ExportError("UNSAFE_EXPORT_PATH", `Published export file does not match its temporary file: ${path.basename(destinationPath)}`);
-    await removeOwnedTemporary(temporaryOwned, { lstat: fsp.lstat, realpath: fsp.realpath, rm: fsp.rm, stat: fsp.stat });
-    temporaryOwned = null;
-    await removeOwnedTemporary(previousDestination, { lstat: fsp.lstat, realpath: fsp.realpath, rm: fsp.rm, stat: fsp.stat });
-    previousDestination = null;
-  } catch (error) {
-    await handle?.close().catch(() => {});
-    if (publishedIdentity) {
-      await rollbackPublishedDestination(destinationPath, publishedIdentity, previousDestination, { lstat: fsp.lstat, realpath: fsp.realpath, rename: fsp.rename, rm: fsp.rm, stat: fsp.stat });
-      previousDestination = null;
-    }
-    if (temporaryOwned) await removeOwnedTemporary(temporaryOwned, { lstat: fsp.lstat, realpath: fsp.realpath, rm: fsp.rm, stat: fsp.stat });
-    if (previousDestination) await restorePreviousDestination(destinationPath, previousDestination, { lstat: fsp.lstat, realpath: fsp.realpath, rename: fsp.rename, stat: fsp.stat });
-    throw error;
-  }
-}
-
-async function moveExistingOutputAside(destinationPath, destination, sourceProtection) {
-  if (!destination.exists) return null;
-  assertSeparatedFromSources(destination, sourceProtection);
-  const backupPath = `${destinationPath}.previous-${process.pid}-${randomUUID()}`;
-  const backup = await assertSeparatedOutputPath(backupPath, sourceProtection, { allowMissing: true });
-  if (backup.exists) throw new ExportError("UNSAFE_EXPORT_PATH", `Refusing to reuse an existing export backup file: ${path.basename(backupPath)}`);
-  await fsp.rename(destinationPath, backupPath);
-  const moved = await assertSeparatedOutputPath(backupPath, sourceProtection, { requireRegularFile: true, requireReliableIdentity: true });
-  if (!sameReliableFileIdentity(destination, moved)) {
-    await restoreUnexpectedMove(destinationPath, backupPath, moved, { lstat: fsp.lstat, realpath: fsp.realpath, rename: fsp.rename, stat: fsp.stat });
-    throw new ExportError("UNSAFE_EXPORT_PATH", "Existing export destination identity changed while it was moved aside");
-  }
-  return { path: backupPath, identity: moved };
-}
-
-async function assertPerformanceProfileSeparated(profilePath, outputRoot, sourceProtection) {
-  const profile = await inspectSeparatedPath(profilePath, { allowMissing: true, rejectAliases: true });
-  assertSeparatedFromSources(profile, sourceProtection);
-  const output = await inspectSeparatedPath(outputRoot, { allowMissing: true, rejectAliases: true });
-  if (pathsOverlap(profile.canonicalPath, output.canonicalPath)) throw new ExportError("UNSAFE_EXPORT_PATH", "The performance profile must be stored outside the export output folder");
-}
-
-async function assertSeparatedExportRoot(candidateOutputRoot, sourceRoots) {
-  const output = await inspectSeparatedPath(candidateOutputRoot, { allowMissing: true, rejectAliases: true });
-  for (const sourceRoot of sourceRoots) {
-    const source = await inspectSeparatedPath(sourceRoot, { requireDirectory: true });
-    if (pathsOverlap(output.canonicalPath, source.canonicalPath)) {
-      throw new ExportError("OUTPUT_OVERLAPS_SOURCE", `Refusing to export into or above a Codex session source folder: ${path.basename(candidateOutputRoot)}`);
-    }
-  }
-}
-
-async function assertSnapshotDestinationSeparated(sourceIdentity, destinationPath, io) {
-  const destination = await inspectSeparatedPath(destinationPath, { allowMissing: true, io, rejectAliases: true });
-  assertDistinctPathIdentity(sourceIdentity, destination, "Raw destination aliases its source session file");
-}
-
-async function assertSnapshotTemporarySeparated(sourceIdentity, destinationPath, temporaryPath, io) {
-  const destination = await inspectSeparatedPath(destinationPath, { allowMissing: true, io, rejectAliases: true });
-  const temporary = await inspectSeparatedPath(temporaryPath, { allowMissing: true, io, rejectAliases: true });
-  if (temporary.exists) throw new ExportError("UNSAFE_EXPORT_PATH", `Refusing to reuse an existing raw snapshot temporary file: ${path.basename(temporaryPath)}`);
-  assertDistinctPathIdentity(sourceIdentity, destination, "Raw destination aliases its source session file");
-  assertDistinctPathIdentity(sourceIdentity, temporary, "Raw temporary path aliases its source session file");
-  if (sameCanonicalPath(destination.canonicalPath, temporary.canonicalPath)) throw new ExportError("UNSAFE_EXPORT_PATH", "Raw destination and temporary path resolve to the same path");
-}
-
-async function moveExistingDestinationAside(sourceIdentity, destinationPath, io) {
-  const destination = await inspectSeparatedPath(destinationPath, { allowMissing: true, io, rejectAliases: true, requireRegularFile: true, requireReliableIdentity: true });
-  if (!destination.exists) return null;
-  assertDistinctPathIdentity(sourceIdentity, destination, "Existing Raw destination aliases its source session file");
-  const backupPath = `${destinationPath}.previous-${process.pid}-${randomUUID()}`;
-  const backup = await inspectSeparatedPath(backupPath, { allowMissing: true, io, rejectAliases: true });
-  if (backup.exists) throw new ExportError("UNSAFE_EXPORT_PATH", `Refusing to reuse an existing raw snapshot backup file: ${path.basename(backupPath)}`);
-  await io.rename(destinationPath, backupPath);
-  const moved = await inspectSeparatedPath(backupPath, { io, rejectAliases: true, requireRegularFile: true, requireReliableIdentity: true });
-  if (!sameReliableFileIdentity(destination, moved)) {
-    await restoreUnexpectedMove(destinationPath, backupPath, moved, io);
-    throw new ExportError("UNSAFE_EXPORT_PATH", "Existing Raw destination identity changed while it was moved aside");
-  }
-  return { path: backupPath, identity: moved };
-}
-
-async function rollbackPublishedDestination(destinationPath, publishedIdentity, previousDestination, io) {
-  if (!publishedIdentity) throw new ExportError("UNSAFE_EXPORT_PATH", "Published Raw destination identity was not established");
-  const current = await inspectSeparatedPath(destinationPath, { io, rejectAliases: true, requireRegularFile: true, requireReliableIdentity: true });
-  if (!sameReliableFileIdentity(publishedIdentity, current)) throw new ExportError("UNSAFE_EXPORT_PATH", "Published Raw destination was replaced before rollback");
-  const failedPath = `${destinationPath}.failed-${process.pid}-${randomUUID()}`;
-  const failedCandidate = await inspectSeparatedPath(failedPath, { allowMissing: true, io, rejectAliases: true });
-  if (failedCandidate.exists) throw new ExportError("UNSAFE_EXPORT_PATH", `Refusing to reuse an existing failed snapshot path: ${path.basename(failedPath)}`);
-  await io.rename(destinationPath, failedPath);
-  const failedIdentity = await inspectSeparatedPath(failedPath, { io, rejectAliases: true, requireRegularFile: true, requireReliableIdentity: true });
-  if (!sameReliableFileIdentity(publishedIdentity, failedIdentity)) {
-    await restoreUnexpectedMove(destinationPath, failedPath, failedIdentity, io);
-    throw new ExportError("UNSAFE_EXPORT_PATH", "Published Raw destination identity changed during rollback");
-  }
-  if (previousDestination) await restorePreviousDestination(destinationPath, previousDestination, io);
-  await removeOwnedTemporary({ path: failedPath, identity: failedIdentity }, io);
-}
-
-async function restorePreviousDestination(destinationPath, previousDestination, io) {
-  const destination = await inspectSeparatedPath(destinationPath, { allowMissing: true, io, rejectAliases: true });
-  if (destination.exists) throw new ExportError("UNSAFE_EXPORT_PATH", "Refusing to overwrite a destination while restoring the previous Raw snapshot");
-  const previous = await inspectSeparatedPath(previousDestination.path, { io, rejectAliases: true, requireRegularFile: true, requireReliableIdentity: true });
-  if (!sameReliableFileIdentity(previousDestination.identity, previous)) throw new ExportError("UNSAFE_EXPORT_PATH", "Previous Raw destination identity changed before restoration");
-  await io.rename(previousDestination.path, destinationPath);
-}
-
-async function restoreUnexpectedMove(destinationPath, movedPath, movedIdentity, io) {
-  const destination = await inspectSeparatedPath(destinationPath, { allowMissing: true, io, rejectAliases: true });
-  if (destination.exists) throw new ExportError("UNSAFE_EXPORT_PATH", "Could not restore a moved file because the destination was replaced");
-  const moved = await inspectSeparatedPath(movedPath, { io, rejectAliases: true, requireRegularFile: true, requireReliableIdentity: true });
-  if (!sameReliableFileIdentity(movedIdentity, moved)) throw new ExportError("UNSAFE_EXPORT_PATH", "Could not restore a moved file because its identity changed");
-  await io.rename(movedPath, destinationPath);
-}
-
-async function removeOwnedTemporary(owned, io) {
-  if (!owned) return;
-  const current = await inspectSeparatedPath(owned.path, { io, rejectAliases: true, requireRegularFile: true, requireReliableIdentity: true });
-  if (!sameReliableFileIdentity(owned.identity, current)) throw new ExportError("UNSAFE_EXPORT_PATH", `Refusing to remove a temporary file whose identity changed: ${path.basename(owned.path)}`);
-  await io.rm(owned.path);
-}
-
-async function inspectSeparatedPath(candidatePath, options = {}) {
-  const io = { lstat: fsp.lstat, realpath: fsp.realpath, stat: fsp.stat, statIdentity: (file) => fsp.stat(file, { bigint: true }), ...options.io };
-  const absolutePath = path.resolve(candidatePath);
-  let lstat;
-  try {
-    lstat = await io.lstat(absolutePath);
-  } catch (error) {
-    if (error?.code !== "ENOENT" || !options.allowMissing) throw new ExportError("UNSAFE_EXPORT_PATH", `Could not inspect path separation for ${path.basename(candidatePath)}: ${error?.message || error}`);
-  }
-  if (lstat) {
-    if (lstat.isSymbolicLink()) throw new ExportError("UNSAFE_EXPORT_PATH", `Symbolic-link or junction path is not accepted for snapshot publication: ${path.basename(candidatePath)}`);
-    const canonicalPath = await io.realpath(absolutePath);
-    if (options.rejectAliases && !sameCanonicalPath(canonicalPath, absolutePath)) {
-      throw new ExportError("UNSAFE_EXPORT_PATH", `Output path resolves through a symbolic-link, junction or alias component: ${path.basename(candidatePath)}`);
-    }
-    const [stat, identityStat] = await Promise.all([io.stat(canonicalPath), io.statIdentity(canonicalPath)]);
-    if (options.requireRegularFile && !stat.isFile()) throw new ExportError("UNSAFE_EXPORT_PATH", `Expected a regular file while checking path separation: ${path.basename(candidatePath)}`);
-    if (options.requireDirectory && !stat.isDirectory()) throw new ExportError("UNSAFE_EXPORT_PATH", `Expected a directory while checking path separation: ${path.basename(candidatePath)}`);
-    const identity = reliableFileIdentity(identityStat);
-    if (options.requireReliableIdentity && !identity) throw new ExportError("UNSAFE_EXPORT_PATH", `Reliable file identity is unavailable for ${path.basename(candidatePath)}`);
-    return { absolutePath, canonicalPath, exists: true, identity, stat };
-  }
-  const canonicalPath = await canonicalizeMissingPath(absolutePath, io);
-  if (options.rejectAliases && !sameCanonicalPath(canonicalPath, absolutePath)) {
-    throw new ExportError("UNSAFE_EXPORT_PATH", `Output path resolves through a symbolic-link, junction or alias component: ${path.basename(candidatePath)}`);
-  }
-  return { absolutePath, canonicalPath, exists: false, identity: null, stat: null };
-}
-
-async function canonicalizeMissingPath(absolutePath, io) {
-  let ancestor = absolutePath;
-  const suffix = [];
-  while (true) {
-    try {
-      const lstat = await io.lstat(ancestor);
-      if (lstat.isSymbolicLink()) throw new ExportError("UNSAFE_EXPORT_PATH", `Symbolic-link or junction ancestor is not accepted: ${path.basename(ancestor)}`);
-      const realAncestor = await io.realpath(ancestor);
-      return path.join(realAncestor, ...suffix);
-    } catch (error) {
-      if (error instanceof ExportError) throw error;
-      if (error?.code !== "ENOENT") throw new ExportError("UNSAFE_EXPORT_PATH", `Could not resolve path separation for ${path.basename(absolutePath)}: ${error?.message || error}`);
-      const parent = path.dirname(ancestor);
-      if (parent === ancestor) throw new ExportError("UNSAFE_EXPORT_PATH", `No existing ancestor could be resolved for ${path.basename(absolutePath)}`);
-      suffix.unshift(path.basename(ancestor));
-      ancestor = parent;
-    }
-  }
-}
-
-function reliableFileIdentity(stat) {
-  if (typeof stat?.dev === "bigint" && typeof stat?.ino === "bigint") {
-    if (stat.dev < 0n || stat.ino <= 0n) return null;
-    return `${stat.dev}:${stat.ino}`;
-  }
-  if (!Number.isSafeInteger(stat?.dev) || !Number.isSafeInteger(stat?.ino) || stat.dev < 0 || stat.ino <= 0) return null;
-  return `${stat.dev}:${stat.ino}`;
-}
-
-async function filesHaveIdenticalVerifiedBytes(leftPath, leftIdentity, rightPath, rightIdentity, sourceProtection) {
-  const leftBefore = await assertSeparatedOutputPath(leftPath, sourceProtection, { requireRegularFile: true, requireReliableIdentity: true });
-  const rightBefore = await assertSeparatedOutputPath(rightPath, sourceProtection, { requireRegularFile: true, requireReliableIdentity: true });
-  if (!sameReliableFileIdentity(leftIdentity, leftBefore) || !sameReliableFileIdentity(rightIdentity, rightBefore)) {
-    throw new ExportError("UNSAFE_EXPORT_PATH", "An export file changed before byte comparison");
-  }
-  if (leftBefore.stat.size !== rightBefore.stat.size) return false;
-  const [leftHash, rightHash] = await Promise.all([sha256File(leftPath), sha256File(rightPath)]);
-  const leftAfter = await assertSeparatedOutputPath(leftPath, sourceProtection, { requireRegularFile: true, requireReliableIdentity: true });
-  const rightAfter = await assertSeparatedOutputPath(rightPath, sourceProtection, { requireRegularFile: true, requireReliableIdentity: true });
-  if (!sameReliableFileIdentity(leftBefore, leftAfter) || !sameReliableFileIdentity(rightBefore, rightAfter)
-    || !sameFileVersion(leftBefore.stat, leftAfter.stat) || !sameFileVersion(rightBefore.stat, rightAfter.stat)) {
-    throw new ExportError("UNSAFE_EXPORT_PATH", "An export file changed during byte comparison");
-  }
-  return leftHash === rightHash;
-}
-
-async function beginExportGeneration(outputRoot, sourceProtection, options = {}) {
-  throwIfExportAborted(options.abortSignal);
-  const root = path.resolve(outputRoot);
-  const markerPath = path.join(root, INCOMPLETE_MARKER_NAME);
-  const existingMarker = await fsp.lstat(markerPath).then(() => true, (error) => {
-    if (error?.code === "ENOENT") return false;
-    throw error;
-  });
-  if (existingMarker) {
-    throw new ExportError("INCOMPLETE_EXPORT_EXISTS", `The output folder already contains ${INCOMPLETE_MARKER_NAME}. Use a new empty output folder, or manually inspect and remove the incomplete export.`);
-  }
-  const markerCandidate = await assertSeparatedOutputPath(markerPath, sourceProtection, { allowMissing: true, requireRegularFile: true, requireReliableIdentity: true });
-  if (markerCandidate.exists) {
-    throw new ExportError("INCOMPLETE_EXPORT_EXISTS", `The output folder already contains ${INCOMPLETE_MARKER_NAME}. Use a new empty output folder, or manually inspect and remove the incomplete export.`);
-  }
-
-  let previous;
-  if (options.reservedOutput) {
-    const current = await inspectSeparatedPath(root, { rejectAliases: true, requireDirectory: true, requireReliableIdentity: true });
-    if (!sameReliableFileIdentity(current, options.reservedOutput)) throw new ExportError("UNSAFE_EXPORT_PATH", "The new export folder was replaced");
-    if ((await fsp.readdir(root)).some(name => name !== ".codex-export.lock")) {
-      throw new ExportError("EXPORT_DESTINATION_COLLISION", "The new export folder was populated before writing started");
-    }
-    previous = { describedPaths: new Map(), generatedAt: new Date().toISOString(), rawSessions: new Map() };
-  } else {
-    previous = await inspectPreviousExportGeneration(root, sourceProtection);
-  }
-  const generation = {
-    root,
-    sourceProtection,
-    marker: null,
-    describedPreviousPaths: previous.describedPaths,
-    generatedAt: previous.generatedAt,
-    previousRawSessions: previous.rawSessions,
-    abortSignal: options.abortSignal,
-  };
-  for (const candidate of options.plannedPaths || []) await assertGenerationDestinationWritable(candidate, generation);
-
-  const temporaryPath = `${markerPath}.partial-${process.pid}-${randomUUID()}`;
-  await assertSeparatedOutputPath(temporaryPath, sourceProtection, { allowMissing: true });
-  let handle;
-  let temporaryOwned = null;
-  let markerPublished = false;
-  try {
-    handle = await fsp.open(temporaryPath, "wx");
-    const openedStat = await handle.stat({ bigint: true });
-    const openedIdentity = reliableFileIdentity(openedStat);
-    if (!openedStat.isFile() || !openedIdentity) throw new ExportError("UNSAFE_EXPORT_PATH", `Reliable file identity is unavailable for ${INCOMPLETE_MARKER_NAME}`);
-    temporaryOwned = { path: temporaryPath, identity: { identity: openedIdentity } };
-    await handle.writeFile([
-      "Codex Project Chat Export",
-      "Status: INCOMPLETE",
-      "",
-      "This export generation did not complete successfully.",
-      "Do not use manifest.json, index.html or index.md while this marker exists.",
-      "Use a new empty output folder, or manually inspect and remove this incomplete export.",
-      "",
-    ].join("\n"), "utf8");
-    throwIfExportAborted(options.abortSignal);
-    await handle.sync();
-    const writtenStat = await handle.stat({ bigint: true });
-    if (reliableFileIdentity(writtenStat) !== openedIdentity) throw new ExportError("UNSAFE_EXPORT_PATH", `The ${INCOMPLETE_MARKER_NAME} identity changed while it was written`);
-    await handle.close();
-    handle = null;
-    const temporary = await assertSeparatedOutputPath(temporaryPath, sourceProtection, { requireRegularFile: true, requireReliableIdentity: true });
-    if (temporary.identity !== openedIdentity) throw new ExportError("UNSAFE_EXPORT_PATH", `The temporary ${INCOMPLETE_MARKER_NAME} was replaced before publication`);
-    temporaryOwned = { path: temporaryPath, identity: temporary };
-    await fsp.link(temporaryPath, markerPath);
-    markerPublished = true;
-    const published = await assertSeparatedOutputPath(markerPath, sourceProtection, { requireRegularFile: true, requireReliableIdentity: true });
-    if (published.identity !== openedIdentity) throw new ExportError("UNSAFE_EXPORT_PATH", `The published ${INCOMPLETE_MARKER_NAME} does not match the run-owned marker`);
-    await removeOwnedTemporary(temporaryOwned, { lstat: fsp.lstat, realpath: fsp.realpath, rm: fsp.rm, stat: fsp.stat });
-    temporaryOwned = null;
-    generation.marker = { path: markerPath, identity: published };
-    return generation;
-  } catch (error) {
-    await handle?.close().catch(() => {});
-    if (temporaryOwned) await removeOwnedTemporary(temporaryOwned, { lstat: fsp.lstat, realpath: fsp.realpath, rm: fsp.rm, stat: fsp.stat });
-    if (error?.code === "EEXIST") throw new ExportError("INCOMPLETE_EXPORT_EXISTS", `The output folder already contains ${INCOMPLETE_MARKER_NAME}. Use a new empty output folder, or manually inspect and remove the incomplete export.`);
-    if (markerPublished) throw new ExportError(error?.code || "EXPORT_MARKER_FAILED", `${error?.message || error}. ${INCOMPLETE_MARKER_NAME} remains present and the export is incomplete.`);
-    throw error;
-  }
-}
-
-async function inspectPreviousExportGeneration(outputRoot, sourceProtection) {
-  const manifestPath = path.join(outputRoot, "manifest.json");
-  const manifestBefore = await assertSeparatedOutputPath(manifestPath, sourceProtection, { allowMissing: true, requireRegularFile: true, requireReliableIdentity: true });
-  if (!manifestBefore.exists) {
-    for (const name of GENERATION_ROOT_FILES.filter((value) => value !== "manifest.json")) {
-      const candidate = await assertSeparatedOutputPath(path.join(outputRoot, name), sourceProtection, { allowMissing: true, requireRegularFile: true, requireReliableIdentity: true });
-      if (candidate.exists) throw new ExportError("UNOWNED_EXPORT_FILE", `Refusing to overwrite ${name} because no valid previous manifest assigns it to an exporter generation`);
-    }
-    await verifyPreviousAssetDirectoryOwnership(outputRoot, new Map(), sourceProtection);
-    return { describedPaths: new Map(), generatedAt: new Date().toISOString(), rawSessions: new Map() };
-  }
-
-  let manifest;
-  try {
-    manifest = JSON.parse(await fsp.readFile(manifestPath, "utf8"));
-  } catch (error) {
-    throw new ExportError("INVALID_PREVIOUS_MANIFEST", `The previous manifest is not valid JSON: ${error?.message || error}`);
-  }
-  const manifestAfter = await assertSeparatedOutputPath(manifestPath, sourceProtection, { requireRegularFile: true, requireReliableIdentity: true });
-  if (!sameReliableFileIdentity(manifestBefore, manifestAfter) || manifestBefore.stat.size !== manifestAfter.stat.size || manifestBefore.stat.mtimeMs !== manifestAfter.stat.mtimeMs) {
-    throw new ExportError("INVALID_PREVIOUS_MANIFEST", "The previous manifest changed while it was being validated");
-  }
-
-  const assetManifest = await readPreviousAssetManifest(outputRoot, manifest, sourceProtection);
-  const describedPaths = collectPreviousGenerationPaths(manifest, assetManifest);
-  for (const name of GENERATION_ROOT_FILES) {
-    const candidate = await assertSeparatedOutputPath(path.join(outputRoot, name), sourceProtection, { allowMissing: true, requireRegularFile: true, requireReliableIdentity: true });
-    if (candidate.exists && !describedPaths.has(generationPathKey(name))) {
-      throw new ExportError("UNOWNED_EXPORT_FILE", `Refusing to reuse ${name} because the previous manifest does not describe it`);
-    }
-  }
-  await verifyPreviousAssetDirectoryOwnership(outputRoot, describedPaths, sourceProtection);
-  const rawSessions = new Map();
-  for (const session of manifest.sessions) {
-    if (!session.raw_export_file) continue;
-    rawSessions.set(generationPathKey(validatedGenerationRelativePath(session.raw_export_file, "raw")), session);
-  }
-  return {
-    describedPaths,
-    generatedAt: isCanonicalIsoTimestamp(manifest.generated_at) ? manifest.generated_at : new Date().toISOString(),
-    rawSessions,
-  };
-}
-
-async function readPreviousAssetManifest(outputRoot, manifest, sourceProtection) {
-  if (manifest.assets_manifest === undefined) return null;
-  const relativePath = validatedGenerationRelativePath(manifest.assets_manifest, "asset_manifest");
-  const manifestPath = path.join(outputRoot, ...relativePath.split("/"));
-  const before = await assertSeparatedOutputPath(manifestPath, sourceProtection, { allowMissing: true, requireRegularFile: true, requireReliableIdentity: true });
-  if (!before.exists) throw new ExportError("INVALID_PREVIOUS_MANIFEST", "The previous root manifest points to a missing asset manifest");
-  let assetManifest;
-  try {
-    assetManifest = JSON.parse(await fsp.readFile(manifestPath, "utf8"));
-  } catch (error) {
-    throw new ExportError("INVALID_PREVIOUS_MANIFEST", `The previous asset manifest is not valid JSON: ${error?.message || error}`);
-  }
-  const after = await assertSeparatedOutputPath(manifestPath, sourceProtection, { requireRegularFile: true, requireReliableIdentity: true });
-  if (!sameReliableFileIdentity(before, after) || !sameFileVersion(before.stat, after.stat)) {
-    throw new ExportError("INVALID_PREVIOUS_MANIFEST", "The previous asset manifest changed while it was being validated");
-  }
-  return assetManifest;
-}
-
-async function verifyPreviousAssetDirectoryOwnership(outputRoot, describedPaths, sourceProtection) {
-  const assetsDirectory = path.join(outputRoot, "assets");
-  const inspected = await inspectSeparatedPath(assetsDirectory, { allowMissing: true, rejectAliases: true, requireDirectory: true, requireReliableIdentity: true });
-  assertSeparatedFromSources(inspected, sourceProtection);
-  if (!inspected.exists) return;
-  const entries = await fsp.readdir(assetsDirectory, { withFileTypes: true });
-  for (const entry of entries) {
-    if (!entry.isFile() || entry.isSymbolicLink()) throw new ExportError("UNOWNED_EXPORT_FILE", `Refusing to reuse an unowned or non-regular assets entry: ${entry.name}`);
-    const relativePath = validatedGenerationRelativePath(`assets/${entry.name}`, entry.name === "manifest.json" ? "asset_manifest" : "asset");
-    if (!describedPaths.has(generationPathKey(relativePath))) throw new ExportError("UNOWNED_EXPORT_FILE", `Refusing to reuse ${relativePath} because the previous manifests do not describe it`);
-    await assertSeparatedOutputPath(path.join(assetsDirectory, entry.name), sourceProtection, { requireRegularFile: true, requireReliableIdentity: true });
-  }
-  const after = await inspectSeparatedPath(assetsDirectory, { rejectAliases: true, requireDirectory: true, requireReliableIdentity: true });
-  if (!sameReliableFileIdentity(inspected, after)) throw new ExportError("UNSAFE_EXPORT_PATH", "The assets directory changed while previous-generation ownership was validated");
-}
-
-function collectPreviousGenerationPaths(manifest, assetManifest = null) {
-  if (!manifest || manifest.archive_format_version !== ARCHIVE_FORMAT_VERSION || !Array.isArray(manifest.sessions) || !manifest.formats || typeof manifest.formats !== "object") {
-    throw new ExportError("INVALID_PREVIOUS_MANIFEST", "The previous manifest does not match archive format version 1");
-  }
-  const authorized = new Map();
-  addAuthorizedGenerationPath(authorized, "manifest.json", "root");
-  addAuthorizedGenerationPath(authorized, "README.txt", "root");
-  if (manifest.formats.html === true) addAuthorizedGenerationPath(authorized, "index.html", "root");
-  if (manifest.formats.markdown === true) addAuthorizedGenerationPath(authorized, "index.md", "root");
-  if ((manifest.formats.attachments === true) !== Boolean(assetManifest)) throw new ExportError("INVALID_PREVIOUS_MANIFEST", "The previous root and asset manifest attachment declarations disagree");
-  if (assetManifest) {
-    if (manifest.assets_manifest !== ASSET_MANIFEST_PATH || ![1, 2].includes(assetManifest.schema_version) || assetManifest.hash_algorithm !== "sha256" || !Array.isArray(assetManifest.assets)) {
-      throw new ExportError("INVALID_PREVIOUS_MANIFEST", "The previous asset manifest does not match a supported schema version");
-    }
-    addAuthorizedGenerationPath(authorized, ASSET_MANIFEST_PATH, "asset_manifest");
-    const sortedAssetHashes = assetManifest.assets.map((asset) => asset?.sha256);
-    const lexicalAssetHashes = [...sortedAssetHashes].sort((left, right) => String(left) < String(right) ? -1 : String(left) > String(right) ? 1 : 0);
-    if (JSON.stringify(sortedAssetHashes) !== JSON.stringify(lexicalAssetHashes)) throw new ExportError("INVALID_PREVIOUS_MANIFEST", "The previous asset manifest is not sorted by SHA-256");
-    const sessionOrder = new Map();
-    for (let index = 0; index < manifest.sessions.length; index += 1) {
-      const sessionId = manifest.sessions[index]?.session_id;
-      if (typeof sessionId !== "string" || sessionOrder.has(sessionId)) throw new ExportError("INVALID_PREVIOUS_MANIFEST", "The previous manifest cannot establish a unique asset session order");
-      sessionOrder.set(sessionId, index);
-    }
-    for (const asset of assetManifest.assets) {
-      if (!isValidPreviousAssetEntry(asset, sessionOrder, assetManifest.schema_version)) throw new ExportError("INVALID_PREVIOUS_MANIFEST", "The previous asset manifest contains an invalid asset record");
-      addAuthorizedGenerationPath(authorized, asset.path, "asset");
-    }
-    const occurrences = assetManifest.assets.reduce((sum, asset) => sum + asset.uses.length, 0);
-    const uniqueBytes = assetManifest.assets.reduce((sum, asset) => sum + asset.bytes, 0);
-    const occurrenceBytes = assetManifest.assets.reduce((sum, asset) => sum + asset.bytes * asset.uses.length, 0);
-    if (manifest.asset_occurrences !== occurrences || manifest.unique_assets !== assetManifest.assets.length || manifest.unique_asset_bytes !== uniqueBytes || manifest.deduplicated_asset_bytes_saved !== occurrenceBytes - uniqueBytes) {
-      throw new ExportError("INVALID_PREVIOUS_MANIFEST", "The previous root manifest asset summaries do not match its asset manifest");
-    }
-  }
-  for (const session of manifest.sessions) {
-    if (!session || typeof session !== "object") throw new ExportError("INVALID_PREVIOUS_MANIFEST", "The previous manifest contains an invalid session record");
-    if (session.raw_export_file) addAuthorizedGenerationPath(authorized, session.raw_export_file, "raw");
-    if (session.markdown_file) addAuthorizedGenerationPath(authorized, session.markdown_file, "markdown");
-    if (session.docx_file) {
-      if (manifest.formats.docx !== true) throw new ExportError("INVALID_PREVIOUS_MANIFEST", "The previous manifest contains a DOCX path without declaring the DOCX format");
-      addAuthorizedGenerationPath(authorized, session.docx_file, "docx");
-    }
-    if (session.pdf_file) {
-      if (manifest.formats.pdf !== true) throw new ExportError("INVALID_PREVIOUS_MANIFEST", "The previous manifest contains a PDF path without declaring the PDF format");
-      addAuthorizedGenerationPath(authorized, session.pdf_file, "pdf");
-    }
-  }
-  const sessionIds = new Set(manifest.sessions.map((session) => session.session_id));
-  const selectedRawPaths = new Set(manifest.sessions.map((session) => session.raw_export_file).filter(Boolean).map((value) => validatedGenerationRelativePath(value, "raw")));
-  if (manifest.history_reference_closure !== undefined && !Array.isArray(manifest.history_reference_closure)) {
-    throw new ExportError("INVALID_PREVIOUS_MANIFEST", "The previous manifest contains an invalid paginated history closure collection");
-  }
-  const derivedHistoryPaths = new Map();
-  const closureSessionIds = new Set();
-  for (const closure of manifest.history_reference_closure || []) {
-    if (!closure || typeof closure !== "object" || Object.keys(closure).some((key) => !["session_id", "segments"].includes(key)) || !sessionIds.has(closure.session_id) || closureSessionIds.has(closure.session_id) || !Array.isArray(closure.segments) || !closure.segments.length) {
-      throw new ExportError("INVALID_PREVIOUS_MANIFEST", "The previous manifest contains an invalid paginated history closure");
-    }
-    closureSessionIds.add(closure.session_id);
-    for (const segment of closure.segments) {
-      if (!isValidHistoryClosureSegment(segment)) throw new ExportError("INVALID_PREVIOUS_MANIFEST", "The previous manifest contains an invalid paginated history segment");
-      if (segment.snapshot_kind === "DERIVED_EXACT_PREFIX") {
-        const relativePath = validatedGenerationRelativePath(segment.snapshot_file, "raw");
-        const key = generationPathKey(relativePath);
-        const signature = `${segment.rollout_id}\0${segment.end_ordinal_exclusive}\0${segment.end_byte_offset}\0${segment.prefix_sha256}`;
-        const existing = derivedHistoryPaths.get(key);
-        if (existing && existing !== signature) throw new ExportError("INVALID_PREVIOUS_MANIFEST", "A derived history snapshot path describes conflicting source prefixes");
-        if (!existing) {
-          addAuthorizedGenerationPath(authorized, relativePath, "raw");
-          derivedHistoryPaths.set(key, signature);
-        }
-      }
-      if (segment.snapshot_kind === "SELECTED_FULL_SOURCE" && !selectedRawPaths.has(validatedGenerationRelativePath(segment.snapshot_file, "raw"))) {
-        throw new ExportError("INVALID_PREVIOUS_MANIFEST", "A paginated history closure does not reference a selected Raw snapshot");
-      }
-    }
-  }
-  return authorized;
-}
-
-function isValidHistoryClosureSegment(segment) {
-  if (!segment || typeof segment !== "object") return false;
-  const allowed = new Set(["rollout_id", "thread_id", "storage", "source_root", "source_relative_path", "source_representation", "end_ordinal_exclusive", "end_byte_offset", "prefix_size_bytes", "prefix_sha256", "snapshot_kind", "snapshot_file"]);
-  if (Object.keys(segment).some((key) => !allowed.has(key))) return false;
-  if (![segment.rollout_id, segment.thread_id].every((value) => typeof value === "string" && value.length > 0 && value.length <= 256)) return false;
-  if (![["active", "sessions"], ["archived", "archived_sessions"]].some(([storage, root]) => segment.storage === storage && segment.source_root === root)) return false;
-  try { validatedGenerationRelativePath(segment.source_relative_path, "source"); } catch { return false; }
-  if (!['jsonl', 'jsonl_zstd'].includes(segment.source_representation)) return false;
-  if (!Number.isSafeInteger(segment.end_ordinal_exclusive) || segment.end_ordinal_exclusive <= 0 || !Number.isSafeInteger(segment.end_byte_offset) || segment.end_byte_offset <= 0 || segment.prefix_size_bytes !== segment.end_byte_offset) return false;
-  if (!isLowerHexSha256Text(segment.prefix_sha256) || !["NOT_INCLUDED", "SELECTED_FULL_SOURCE", "DERIVED_EXACT_PREFIX"].includes(segment.snapshot_kind)) return false;
-  if (segment.snapshot_kind === "NOT_INCLUDED") return segment.snapshot_file === "";
-  return typeof segment.snapshot_file === "string" && segment.snapshot_file.length > 0;
-}
-
-function isValidPreviousAssetEntry(asset, sessionOrder, schemaVersion) {
-  if (!asset || typeof asset !== "object" || !isLowerHexSha256Text(asset.sha256) || !ASSET_EXTENSIONS.includes(asset.extension)) return false;
-  if (asset.path !== `assets/${asset.sha256}.${asset.extension}` || !Number.isSafeInteger(asset.bytes) || asset.bytes < 0 || typeof asset.renderable !== "boolean" || !Array.isArray(asset.uses)) return false;
-  const expectedMime = { bin: "application/octet-stream", gif: "image/gif", jpg: "image/jpeg", png: "image/png", webp: "image/webp" }[asset.extension];
-  const allowedKeys = new Set(["sha256", "path", "mime_type", "extension", "bytes", "renderable", "uses"]);
-  if (Object.keys(asset).some((key) => !allowedKeys.has(key)) || !asset.uses.every((use) => isValidPreviousAssetUse(use, expectedMime, sessionOrder, schemaVersion))) return false;
-  for (let index = 1; index < asset.uses.length; index += 1) {
-    if (compareAssetUses(asset.uses[index - 1], asset.uses[index], sessionOrder) > 0) return false;
-  }
-  return asset.mime_type === expectedMime && asset.renderable === (asset.extension !== "bin");
-}
-
-function isValidPreviousAssetUse(use, canonicalMime, sessionOrder, schemaVersion) {
-  if (!use || typeof use !== "object" || !isSafeAssetSessionReference(use.session_id) || !sessionOrder.has(use.session_id) || !Number.isSafeInteger(use.record_ordinal) || use.record_ordinal <= 0 || !Number.isSafeInteger(use.attachment_ordinal) || use.attachment_ordinal <= 0) return false;
-  const hasMime = Object.hasOwn(use, "declared_mime");
-  const legacyKeys = hasMime
-    ? new Set(["attachment_ordinal", "record_ordinal", "session_id", "declared_mime", "mime_mismatch"])
-    : new Set(["attachment_ordinal", "record_ordinal", "session_id"]);
-  const provenanceKeys = new Set([
-    "canonical_attachment_ordinal", "canonical_record_ordinal", "classification", "content_type", "mirror_kind",
-    "reading_disposition", "record_type", "role", "timestamp", "tool_origin",
-  ]);
-  const allowedKeys = schemaVersion === 2 ? new Set([...legacyKeys, ...provenanceKeys]) : legacyKeys;
-  if (Object.keys(use).some((key) => !allowedKeys.has(key))) return false;
-  if (hasMime && (!isSafeDeclaredMime(use.declared_mime) || use.mime_mismatch !== (use.declared_mime !== canonicalMime))) return false;
-  if (schemaVersion === 1) return true;
-  if ([...provenanceKeys].some((key) => !Object.hasOwn(use, key))) return false;
-  const nullableOrdinal = (value) => value === null || (Number.isSafeInteger(value) && value > 0);
-  return nullableOrdinal(use.canonical_attachment_ordinal)
-    && nullableOrdinal(use.canonical_record_ordinal)
-    && [use.classification, use.content_type, use.mirror_kind, use.reading_disposition, use.record_type, use.role, use.timestamp, use.tool_origin].every(isSafeManifestUseText);
-}
-
-function isSafeManifestUseText(value) {
-  if (typeof value !== "string" || value.length > 256) return false;
-  for (const character of value) {
-    const code = character.charCodeAt(0);
-    if (code < 0x20 || code === 0x7f) return false;
-  }
-  return true;
-}
-
-function compareAssetUses(left, right, sessionOrder) {
-  return sessionOrder.get(left.session_id) - sessionOrder.get(right.session_id)
-    || left.record_ordinal - right.record_ordinal
-    || left.attachment_ordinal - right.attachment_ordinal;
-}
-
-function isSafeAssetSessionReference(value) {
-  const text = typeof value === "string" ? value : "";
-  if (!text || text.length > 256 || text !== text.trim()) return false;
-  for (const character of text) {
-    const code = character.charCodeAt(0);
-    if (code < 0x20 || code === 0x7f || "/\\:".includes(character)) return false;
-  }
-  return true;
-}
-
-function isSafeDeclaredMime(value) {
-  if (typeof value !== "string" || !value || value.length > 127 || value !== value.toLowerCase() || value.split("/").length !== 2) return false;
-  for (const character of value) {
-    const code = character.charCodeAt(0);
-    const alphanumeric = (code >= 48 && code <= 57) || (code >= 97 && code <= 122);
-    if (!alphanumeric && !"!#$&^_.+-/".includes(character)) return false;
-  }
-  return true;
-}
-
-function isLowerHexSha256Text(value) {
-  if (typeof value !== "string" || value.length !== 64) return false;
-  for (const character of value) {
-    const code = character.charCodeAt(0);
-    if (!((code >= 48 && code <= 57) || (code >= 97 && code <= 102))) return false;
-  }
-  return true;
-}
-
-function addAuthorizedGenerationPath(authorized, value, kind) {
-  const relativePath = validatedGenerationRelativePath(value, kind);
-  const key = generationPathKey(relativePath);
-  if (authorized.has(key)) throw new ExportError("INVALID_PREVIOUS_MANIFEST", `The previous manifest assigns the same export path more than once: ${relativePath}`);
-  authorized.set(key, relativePath);
-}
-
-function validatedGenerationRelativePath(value, kind = "any") {
-  if (typeof value !== "string" || !value || value.includes("\0") || path.win32.isAbsolute(value) || path.posix.isAbsolute(value)) {
-    throw new ExportError("INVALID_PREVIOUS_MANIFEST", "The previous manifest contains an absolute or invalid export path");
-  }
-  const portable = toPosixPath(value);
-  const segments = portable.split("/");
-  if (segments.some((segment) => !segment || segment === "." || segment === ".." || segment.includes(":"))) {
-    throw new ExportError("INVALID_PREVIOUS_MANIFEST", `The previous manifest contains a non-canonical export path: ${portable}`);
-  }
-  const normalized = segments.join("/");
-  const validRoot = GENERATION_ROOT_FILES.includes(normalized);
-  const validRaw = normalized.startsWith("raw/") && (normalized.toLowerCase().endsWith(".jsonl") || isCompressedRolloutPath(normalized));
-  const validMarkdown = (normalized.startsWith("md/") || normalized.startsWith("markdown/")) && normalized.toLowerCase().endsWith(".md");
-  const validDocx = normalized.startsWith("docx/") && normalized.toLowerCase().endsWith(".docx");
-  const validPdf = normalized.startsWith("pdf/") && normalized.toLowerCase().endsWith(".pdf");
-  const validAssetManifest = normalized === ASSET_MANIFEST_PATH;
-  const validAsset = isCanonicalAssetPath(normalized);
-  const validSource = normalized.toLowerCase().endsWith(".jsonl") || normalized.toLowerCase().endsWith(".jsonl.zst");
-  if ((kind === "root" && !validRoot) || (kind === "raw" && !validRaw) || (kind === "source" && !validSource) || (kind === "markdown" && !validMarkdown) || (kind === "docx" && !validDocx) || (kind === "pdf" && !validPdf) || (kind === "asset_manifest" && !validAssetManifest) || (kind === "asset" && !validAsset) || (kind === "any" && !validRoot && !validRaw && !validMarkdown && !validDocx && !validPdf && !validAssetManifest && !validAsset)) {
-    throw new ExportError("INVALID_PREVIOUS_MANIFEST", `The previous manifest contains an unexpected export path: ${normalized}`);
-  }
-  return normalized;
-}
-
-function isCanonicalAssetPath(value) {
-  const segments = String(value).split("/");
-  if (segments.length !== 2 || segments[0] !== "assets") return false;
-  const nameParts = segments[1].split(".");
-  return nameParts.length === 2 && isLowerHexSha256Text(nameParts[0]) && ASSET_EXTENSIONS.includes(nameParts[1]);
-}
-
-function generationPathKey(value) {
-  const normalized = toPosixPath(value);
-  return process.platform === "win32" ? normalized.toLowerCase() : normalized;
-}
-
-function generationAbsolutePath(outputRoot, relativePath) {
-  const validated = validatedGenerationRelativePath(relativePath);
-  const absolutePath = path.resolve(outputRoot, ...validated.split("/"));
-  if (!isPathInside(absolutePath, outputRoot) || sameCanonicalPath(absolutePath, outputRoot)) throw new ExportError("INVALID_PREVIOUS_MANIFEST", `Export path escapes the output folder: ${validated}`);
-  return absolutePath;
-}
-
-async function assertGenerationDestinationWritable(candidatePath, generation) {
-  const absolutePath = path.isAbsolute(candidatePath) ? path.resolve(candidatePath) : generationAbsolutePath(generation.root, candidatePath);
-  if (!isPathInside(absolutePath, generation.root) || sameCanonicalPath(absolutePath, generation.root)) throw new ExportError("UNSAFE_EXPORT_PATH", "Export generation path is outside the output folder");
-  const relativePath = validatedGenerationRelativePath(path.relative(generation.root, absolutePath));
-  const key = generationPathKey(relativePath);
-  const candidate = await inspectSeparatedPath(absolutePath, { allowMissing: true, rejectAliases: true, requireRegularFile: true, requireReliableIdentity: true });
-  assertSeparatedFromSources(candidate, generation.sourceProtection);
-  if (candidate.exists && !generation.describedPreviousPaths.has(key)) {
-    throw new ExportError("UNOWNED_EXPORT_FILE", `Refusing to reuse ${relativePath} because the previous manifest does not describe it`);
-  }
-  return candidate;
-}
-
-function previousRawSession(generation, destinationPath) {
-  if (!generation?.previousRawSessions) return null;
-  const relativePath = validatedGenerationRelativePath(path.relative(generation.root, destinationPath), "raw");
-  return generation.previousRawSessions.get(generationPathKey(relativePath)) || null;
-}
-
-async function completeExportGeneration(generation) {
-  if (!generation?.marker) throw new ExportError("EXPORT_VERIFICATION_FAILED", "The export generation has no verified incomplete marker");
-  throwIfExportAborted(generation.abortSignal);
-  await removeOwnedTemporary(generation.marker, { lstat: fsp.lstat, realpath: fsp.realpath, rm: fsp.rm, stat: fsp.stat });
-  generation.marker = null;
-}
-
-function sameReliableFileIdentity(left, right) {
-  return Boolean(left?.identity && right?.identity && left.identity === right.identity);
-}
-
-function assertDistinctPathIdentity(left, right, message) {
-  if (sameCanonicalPath(left.canonicalPath, right.canonicalPath) || sameReliableFileIdentity(left, right)) throw new ExportError("OUTPUT_OVERLAPS_SOURCE", message);
-  if (left.exists && right.exists && (!left.identity || !right.identity)) throw new ExportError("UNSAFE_EXPORT_PATH", "Reliable file identity is required to prove source and destination separation");
-}
-
-function sameCanonicalPath(left, right) {
-  return normalizePathForCompare(left) === normalizePathForCompare(right);
-}
-
-function pathsOverlap(left, right) {
-  return isPathInside(left, right) || isPathInside(right, left);
-}
-
-function isCanonicalIsoTimestamp(value) {
-  if (typeof value !== "string") return false;
-  const timestamp = Date.parse(value);
-  return Number.isFinite(timestamp) && new Date(timestamp).toISOString() === value;
-}
-
-async function sha256File(file, abortSignal = undefined) {
-  const hash = createHash("sha256");
-  const input = fs.createReadStream(file);
-  for await (const chunk of input) {
-    throwIfExportAborted(abortSignal);
-    hash.update(chunk);
-  }
-  throwIfExportAborted(abortSignal);
-  return hash.digest("hex");
-}
-
 function validatedSourceRelativePath(sourcePath, sourceRootPath) {
   const relative = path.relative(path.resolve(sourceRootPath), path.resolve(sourcePath));
   if (!relative || !isPathInside(sourcePath, sourceRootPath)) throw new ExportError("INVALID_SOURCE_RELATIVE_PATH", `Source file is outside its declared ${path.basename(sourceRootPath)} root: ${path.basename(sourcePath)}`);
   return toPosixPath(relative);
-}
-
-function normalizePathForCompare(value) {
-  const resolved = path.resolve(value);
-  return process.platform === "win32" ? resolved.toLowerCase() : resolved;
 }
 
 function historyProjectIdentity(cwd) {
@@ -4581,12 +3441,6 @@ function sameRecordedPathIdentity(left, right, platform = process.platform) {
   return Boolean(leftIdentity && leftIdentity === recordedPathIdentity(right, platform));
 }
 
-function isPathInside(candidate, root) {
-  const normalizedCandidate = normalizePathForCompare(candidate);
-  const normalizedRoot = normalizePathForCompare(root);
-  const relative = path.relative(normalizedRoot, normalizedCandidate);
-  return relative === "" || (relative !== ".." && !relative.startsWith(".." + path.sep) && !path.isAbsolute(relative));
-}
 function matchesProject(cwd, filter) {
   if (!filter) return true;
   if (!cwd) return false;
@@ -5455,10 +4309,6 @@ function shortenSessionId(value) {
   return text.length <= 13 ? text : `${text.slice(0, 8)}…${text.slice(-4)}`;
 }
 
-function roundMs(value) {
-  return Math.round(Number(value || 0) * 1000) / 1000;
-}
-
 async function writeSummary(dir, rows, context, sourceProtection, generation, assetSummary, logicalProjects) {
   const { codexHome, sessionsDir, includeArchived, archivedSessionsDir, exportProfile, pathStyle, exportFormats, markdownDirName, copyRaw } = context;
   throwIfExportAborted(context.abortSignal);
@@ -5779,7 +4629,6 @@ function indexUrl(relPath) {
   return toPosixPath(relPath).split("/").map(segment => encodeURIComponent(segment).replaceAll("(", "%28").replaceAll(")", "%29")).join("/");
 }
 function mdLink(relPath) { const link = toPosixPath(relPath); return "[" + mdCell(path.posix.basename(link), true) + "](" + indexUrl(link) + ")"; }
-function toPosixPath(value) { return String(value || "").split(path.sep).join("/"); }
 function htmlEscape(value) { return String(value ?? "").replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;").replace(/"/g, "&quot;"); }
 function htmlLink(relPath, label) { const link = toPosixPath(relPath); return link ? `<a href="${htmlEscape(indexUrl(link))}">${htmlEscape(label || path.posix.basename(link))}</a>` : ""; }
 function renderHtmlAssetReferences(references) {
