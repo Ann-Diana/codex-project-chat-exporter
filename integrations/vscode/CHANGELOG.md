@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.2.32 – Unreleased
+
+- Update the bundled stream-json dependency from 3.5.0 to 3.7.0 to address three security advisories.
+
 ## 0.2.31 – Unreleased
 
 - Verify Markdown image markers with bounded PNG and JPEG reads, including JPEG frame headers late in the file. The exporter still verifies the entire local attachment before using its dimensions.

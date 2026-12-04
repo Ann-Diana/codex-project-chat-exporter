@@ -994,7 +994,7 @@ test("regular VSIX builds are byte-identical and their packaged runtime exports 
     assert.equal(identities.length, 1);
     assert.deepEqual(
       { id: identities[0].attributes.Id, publisher: identities[0].attributes.Publisher, version: identities[0].attributes.Version },
-      { id: "codex-project-chat-exporter-vscode", publisher: "ann-diana", version: "0.2.31" },
+      { id: "codex-project-chat-exporter-vscode", publisher: "ann-diana", version: "0.2.32" },
     );
     const changelogAssets = collectElements(vsixManifest, "Asset")
       .filter((element) => element.attributes?.Type === "Microsoft.VisualStudio.Services.Content.Changelog");
@@ -1036,7 +1036,7 @@ test("regular VSIX builds are byte-identical and their packaged runtime exports 
     assert.equal(elementText(collectElements(vsixManifest, "Categories")[0]), extensionPackage.categories.join(","));
     assert.equal(elementText(collectElements(vsixManifest, "Tags")[0]), extensionPackage.keywords.join(","));
     assert.ok(extensionPackage.keywords.length <= 30);
-    assert.equal(extensionPackage.version, "0.2.31");
+    assert.equal(extensionPackage.version, "0.2.32");
     assert.equal(extensionPackage.name, "codex-project-chat-exporter-vscode");
     assert.equal(extensionPackage.publisher, "ann-diana");
     assert.equal(extensionPackage.pricing, "Free");
