@@ -1,5 +1,9 @@
 import assert from "node:assert/strict";
-import { spawn } from "node:child_process";
+import { execFile, spawn } from "node:child_process";
+import { promisify } from "node:util";
+import { writeSync } from "node:fs";
+import { Writable } from "node:stream";
+import { exportArguments, showReport } from "../scripts/windows-launcher.mjs";
 import fs from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
@@ -94,6 +98,16 @@ test("interactive Windows wrapper delegates every profile, document choice and e
   assert.ok(wrapper.includes("set /p"));
   assert.ok(wrapper.includes("DisableDelayedExpansion"), "literal recorded paths must not be rewritten through delayed expansion");
   assert.ok(!wrapper.includes("!PROJECT_FILTER!"));
+  for (const name of ["PROJECT_FILTER", "OUTPUT_DIR"]) {
+    assert.ok(!wrapper.includes("%" + name + "%"), "User input must remain data at the batch boundary");
+  }
+  assert.ok(!wrapper.includes("REPORT_FILE"));
+  const project = 'Archive "June" & July %notes%!';
+  const destination = "Folder (2) & more";
+  const args = exportArguments("export-project", { PROJECT_OPTION: "--recorded-project", PROJECT_FILTER: project,
+    OUTPUT_DIR: destination, PROFILE_FLAG: "--profile readable", FORMAT_FLAG: "--format docx,pdf" });
+  assert.deepEqual(args, ["--recorded-project", project, "--profile", "readable", "--format", "docx,pdf", "--out", destination]);
+  assert.deepEqual(exportArguments("export-all", { PROFILE_FLAG: "--profile complete" }), ["--all", "--profile", "complete"]);
   assert.ok(!wrapper.includes("--raw-jsonl"));
 });
 
@@ -271,4 +285,48 @@ test("direct MJS CLI converts SIGINT across discovery, streaming, rendering and 
       if (mode !== "discovery") assert.ok(files.includes("EXPORT_INCOMPLETE.txt"), `${mode}: expected incomplete marker, found ${files.join(", ")}`);
     }
   } finally { await fs.rm(fixture.temp, { recursive: true, force: true }); }
+});
+
+test("launcher diagnostics open distinct, exclusively created reports, preserving existing contents", async t => {
+  const tempRoot = await fs.realpath(await fs.mkdtemp(path.join(os.tmpdir(), "launcher-report-")));
+  t.after(() => fs.rm(tempRoot, { recursive: true, force: true }));
+  const existing = path.join(tempRoot, "codex-project-chat-exporter-sessions.txt");
+  await fs.writeFile(existing, "preserve");
+  const reports = new Set();
+  async function report(action, flag, value) {
+    const output = new Writable({ write(chunk, encoding, callback) { callback(); } });
+    const run = (args, stdio) => {
+      assert.deepEqual(args, [flag]);
+      assert.equal(stdio[1], stdio[2]);
+      writeSync(stdio[1], value);
+      return 0;
+    };
+    const view = async file => {
+      assert.equal(await fs.readFile(file, "utf8"), value);
+      assert.equal(path.dirname(path.dirname(file)), tempRoot);
+      reports.add(file);
+    };
+    assert.equal(await showReport(action, { tempRoot, run, view, output }), 0);
+  }
+  await Promise.all([report("report-sessions","--list-sessions","one"), report("report-sessions","--list-sessions","two"),
+    report("report-diagnostics","--diagnose","three")]);
+  assert.equal(reports.size, 3);
+  assert.equal(await fs.readFile(existing, "utf8"), "preserve");
+});
+
+test("launcher helper sends a literal recorded project and output path to the real CLI", async t => {
+  const { temp, codexHome, base } = await createFixture();
+  t.after(() => fs.rm(temp, { recursive: true, force: true }));
+  const project = base + " & drawings (50%)!";
+  const output = path.join(temp, "output & proofs (50%)!");
+  const source = path.join(codexHome, "sessions", "rollout-0.jsonl");
+  const rows = (await fs.readFile(source, "utf8")).trim().split("\n").map(line => JSON.parse(line));
+  rows[0].payload.cwd = project;
+  await fs.writeFile(source, rows.map(row => JSON.stringify(row)).join("\n") + "\n");
+  await promisify(execFile)(process.execPath, [path.join(repositoryRoot, "scripts", "windows-launcher.mjs"), "export-project"], {
+    cwd: repositoryRoot, windowsHide: true, env: { ...process.env, CODEX_HOME: codexHome,
+      PROJECT_OPTION: "--recorded-project", PROJECT_FILTER: project, OUTPUT_DIR: output, PROFILE_FLAG: "--profile readable", FORMAT_FLAG: "" },
+  });
+  const manifest = JSON.parse(await fs.readFile(path.join(output, "manifest.json"), "utf8"));
+  assert.deepEqual(manifest.sessions.map(row => row.session_id), ["cli-0"]);
 });

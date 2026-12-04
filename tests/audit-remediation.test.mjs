@@ -58,7 +58,7 @@ async function writeRollout(root, { records, stable = THREAD_ID, rollout = "", s
 }
 
 async function exportFixture(root, output, options = {}) {
-  await exportArchive({ codexHome: root, scope: "all", outputDirectory: output, exportProfile: "complete", includeTools: true, ...options });
+  await exportArchive({ codexHome: root, scope: "all", outputDirectory: output, exportProfile: "complete", includeTools: true, historyProjects: [PARENT_PROJECT], ...options });
   return JSON.parse(await fs.readFile(path.join(output, "manifest.json"), "utf8"));
 }
 
@@ -159,7 +159,14 @@ test("shadowed compressed sources remain physical inventory entries without pars
     const plain = await writeRollout(root, { records: [sessionMeta(), message(1, "COMPRESSED")] });
     await fs.writeFile(`${plain}.zst`, zlib.zstdCompressSync(await fs.readFile(plain)));
     await fs.unlink(plain);
-    await assert.rejects(() => exportFixture(root, path.join(temp, "out")), (error) => error?.code === "COMPRESSED_ROLLOUT_UNSUPPORTED");
+    const manifest = await exportFixture(root, path.join(temp, "out"));
+    const [source] = manifest.coverage.physical_sources;
+    const [row] = manifest.sessions;
+    assert.equal(source.source_representation, "jsonl_zstd");
+    assert.equal(source.full_sha256, row.raw_sha256);
+    assert.equal(source.full_size_bytes, String(row.raw_size_bytes));
+    assert.equal(source.usages[0].read_ranges[0].end_byte_offset, row.logical_jsonl_size_bytes);
+    assert.equal(source.full_file_record_count, 2);
   }));
   await t.test("active and archived pairs", () => withTemp("exporter-shadow-pairs-", async (temp) => {
     const root = path.join(temp, "home");
@@ -944,7 +951,9 @@ test("history-only parents contribute every shadowed compressed partner from the
       records: [sessionMeta(ROLLOUT_C, PROJECT, { history_base: { thread_id: OTHER_ID, end_ordinal_exclusive: 4, end_byte_offset: jsonl(middleRecords).length } }, 4), message(5, "CHILD")],
       stable: ROLLOUT_C,
     });
-    const manifest = await exportFixture(root, path.join(temp, "out"), { scope: "recorded-project", recordedProjectPath: PROJECT });
+    const scoped = { scope: "recorded-project", recordedProjectPath: PROJECT };
+    await assert.rejects(exportFixture(root, path.join(temp, "denied"), { ...scoped, historyProjects: [MIDDLE_PROJECT] }), { code: "HISTORY_PROJECT_CONFIRMATION_REQUIRED" });
+    const manifest = await exportFixture(root, path.join(temp, "out"), { ...scoped, historyProjects: [MIDDLE_PROJECT, PARENT_PROJECT] });
     const thread = manifest.coverage.logical_threads[0];
     assert.equal(manifest.coverage.physical_sources.length, 5);
     assert.equal(manifest.coverage.physical_sources.filter((source) => source.source_representation === "jsonl_zstd").length, 2);

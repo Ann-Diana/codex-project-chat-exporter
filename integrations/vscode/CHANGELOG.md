@@ -1,5 +1,76 @@
 # Changelog
 
+## 0.2.31 – Unreleased
+
+- Verify Markdown image markers with bounded PNG and JPEG reads, including JPEG frame headers late in the file. The exporter still verifies the entire local attachment before using its dimensions.
+
+## 0.2.30 – Unreleased
+
+- Reject destinations inside protected source directories, including ordinary names starting with two dots. Bound title-index line, field and retained metadata sizes before export.
+- Render session Markdown metadata as literal text and bind attachment-manifest uses to verified decoded occurrences.
+- The separate Windows launcher passes free-text arguments directly to Node and creates a private report for each diagnostic run.
+
+## 0.2.29 – Unreleased
+
+- Keep POSIX project identities and Raw filenames with literal backslashes distinct. Preserve local index links and render project names and titles as text, including protocol-relative URLs.
+- Recognize Base64 images with leading whitespace within the streaming record budget. Report physical discovery bytes after the file stream closes.
+- Reject a file configured as the export base before opening session content.
+
+## 0.2.28 – Unreleased
+
+- Ask before including referenced history from another recorded project. The CLI accepts repeatable exact paths with `--history-project`.
+- Read explicit Guardian origin fields, stream encrypted context presence, and enforce discovery and record-buffer limits with explicit errors.
+- Render index metadata as literal Markdown text, encode local file link paths by segment, and probe the destination volume before reading session content.
+
+## 0.2.27 – Unreleased
+
+- Show up to two image previews per Assets cell. Expand the image count to see the rest in order. File attachments stay accessible in their original context.
+
+## 0.2.26 – Unreleased
+
+- Match the HTML index to the warm white and gold hero palette, with shared gold, cyan, coral and mint colors for format labels and file links.
+- Keep storage badges on one line without leading dots. Scale the page title to its available width and keep it on one line.
+
+## 0.2.25 – Unreleased
+
+- Refine the HTML index with an archive header, available-format labels, export totals, compact storage badges and clearer file links. Keep the search bar visible while scrolling on desktop.
+- Preserve the 1,440-pixel content limit and keep wide tables inside their own scroll region. All labels remain in English.
+
+## 0.2.24 – Unreleased
+
+- Center the HTML index within a 1,440-pixel maximum width. Give conversation titles the remaining column space, keep attachment previews compact, and scroll wide tables within their own region on smaller screens.
+- Refresh spacing, typography, table rows, search focus and the collapsed Guardian section.
+
+## 0.2.23 – Unreleased
+
+- Recognize nested Guardian reviews when the selected threads confirm the parent chain to the root session. Reviews without readable content then appear in the collapsed HTML section.
+
+## 0.2.22 – Unreleased
+
+- In the HTML index, collapse only confirmed Guardian reviews whose generated reading view has no readable content. Sessions with messages, attachments or visible tool activity stay in the main list.
+- Source snapshots exported without a reading view stay in the main list. Search covers both sections.
+
+## 0.2.21 – Unreleased
+
+- Group Guardian reviews when the rollout ID identifies the child and the secondary session ID matches its recorded parent. Conflicting identities or origins stay in the main list.
+- Use English for reading-view notices, HTML index labels and counts, and VS Code folder-conflict messages and buttons. Conversation text keeps its original language.
+
+## 0.2.20 – Unreleased
+
+- Group confirmed internal Codex Guardian review sessions in a collapsible HTML index section. Search includes both sections and shows their counts.
+- Explain when Markdown, Word and PDF reading views have no renderable conversation content. Identify encrypted context when present and distinguish unsupported data from content hidden by export settings.
+- Preserve all exported sessions. Raw exports remain byte-identical when enabled.
+
+Guardian review is used by Codex’s automatic approval system and is also part of Daybreak Red Team’s safety controls. [Codex approval reviewer configuration](https://github.com/openai/codex/blob/main/codex-rs/core/config.schema.json) · [OpenAI Daybreak Red Team](https://openai.com/daybreak/red-team/).
+
+## 0.2.19 – Local export folders
+
+- Each VS Code export creates a new dated subfolder in the chosen base folder. Opening the latest export uses the completed subfolder. The CLI keeps its explicit output path.
+
+## 0.2.18 – Local export compatibility candidate
+
+- Project history and workspace export share the same multipart source selection. Zstandard rollouts and referenced predecessors are verified and streamed through all export profiles.
+
 ## 0.2.2 – 2026-10-02
 
 - Clarify the Marketplace description and README introductions for local OpenAI Codex exports.

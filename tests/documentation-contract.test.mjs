@@ -255,7 +255,7 @@ test("CLI help documents exactly the supported parser surface and exit contract"
   assert.equal(helpResult.stderr, "");
   const help = helpResult.stdout;
   const expectedOptions = new Set([
-    "--project", "--recorded-project", "--all", "--list", "--list-sessions", "--diagnose", "--out",
+    "--project", "--recorded-project", "--history-project", "--all", "--list", "--list-sessions", "--diagnose", "--out",
     "--codex-home", "--sessions-dir", "--archived-dir", "--no-archived", "--session-index", "--include-tools",
     "--profile", "--format", "--report-format", "--no-raw", "--no-redact-markdown", "--readable-paths",
     "--performance-profile", "--allow-output-in-tool-dir", "--help", "--version",
@@ -268,6 +268,7 @@ test("CLI help documents exactly the supported parser surface and exit contract"
 
   const sampleValues = {
     "--project": "fixture",
+    "--history-project": path.resolve(os.tmpdir(), "other-project"),
     "--recorded-project": process.platform === "win32" ? "C:\\Synthetic" : "/Synthetic",
     "--out": path.resolve(os.tmpdir(), "docs-help-output"),
     "--codex-home": path.resolve(os.tmpdir(), "docs-help-home"),
@@ -382,12 +383,12 @@ test("public documentation keeps scope, format, privacy and version contracts co
   ]) assert.equal(allPublicText.includes(forbidden), false, forbidden);
   assert.ok(documents["README.md"].includes("there is no separate JSON document per session"));
   assert.ok(documents["README.md"].includes("Raw JSONL is source-faithful and is not automatically safe to share"));
-  assert.ok(vscodeReadmeLower.includes("folder is created only when an export actually starts"));
+  assert.ok(vscodeReadmeLower.includes("subfolder is created after source selection and path checks"));
   assert.ok(documents["integrations/vscode/README.md"].includes("Raw JSONL is source-faithful and is not automatically safe to share"));
   assert.ok(documents["integrations/vscode/README.md"].includes("No telemetry, uploader or application-level remote content fetch"));
   assert.equal(vscodeReadmeLower.includes("before the first publication"), false);
   assert.equal(vscodeReadmeLower.includes("after the marketplace release"), false);
-  for (const text of ["without overwriting", "Anderen Ordner wählen…", "Ordner öffnen", "only to this run", "last successful export status", "Activity Bar", "Extension Settings"]) assert.ok(documents["integrations/vscode/README.md"].includes(text), text);
+  for (const text of ["without overwriting", "Choose Another Folder…", "Open Folder", "only to this run", "last successful export status", "Activity Bar", "Extension Settings"]) assert.ok(documents["integrations/vscode/README.md"].includes(text), text);
   assert.ok(documents["integrations/vscode/README.md"].includes("a version that is also available as a VSIX on GitHub Releases"));
   assert.equal(documents["integrations/vscode/README.md"].includes("is not published in the Visual Studio Code Marketplace"), false);
   assert.ok(vscodeReadmeLower.includes("asks for a folder for every export"));
@@ -418,7 +419,12 @@ test("public documentation keeps scope, format, privacy and version contracts co
   assert.ok(releasePreparation.indexOf("## Unreleased") < releasePreparation.indexOf("## 0.3.1 – 2026-09-06"));
   assert.ok(releasePreparation.includes("The latest published release is `v0.4.0`, dated 2026-09-23."));
 
-  assert.equal(normalizeTextLineEndings(changelog).split("## Unreleased\n")[1].split("## 0.4.0 – 2026-09-23")[0].trim(), "", "root Unreleased must remain empty");
+  const candidateNotes = version => normalizeTextLineEndings(extensionChangelog).split("## " + version + " – Unreleased\n")[1].split("\n## ")[0].trim();
+  const sources = markdownLinkTargets(candidateNotes("0.2.20"));
+  assert.ok(sources.some(target => target === "https://openai.com/daybreak/red-team/"), "the 0.2.20 notes must link to the Daybreak Red Team source");
+  const rootUnreleased = normalizeTextLineEndings(changelog).split("## Unreleased\n")[1].split("## 0.4.0 – 2026-09-23")[0].trim();
+  const candidates = ["0.2.31", "0.2.30", "0.2.29", "0.2.28", "0.2.27", "0.2.26", "0.2.25", "0.2.24", "0.2.23", "0.2.22", "0.2.21", "0.2.20"];
+  assert.equal(rootUnreleased, candidates.map(version => "### VS Code extension candidate " + version + "\n\n" + candidateNotes(version)).join("\n\n"));
 
   const rootPackage = JSON.parse(await fs.readFile(path.join(repositoryRoot, "package.json"), "utf8"));
   const lockfile = JSON.parse(await fs.readFile(path.join(repositoryRoot, "package-lock.json"), "utf8"));
@@ -426,8 +432,8 @@ test("public documentation keeps scope, format, privacy and version contracts co
   assert.equal(lockfile.version, rootPackage.version);
   assert.equal(lockfile.packages[""].version, rootPackage.version);
   const extensionPackage = JSON.parse(await fs.readFile(path.join(repositoryRoot, "integrations", "vscode", "package.json"), "utf8"));
-  assert.equal(extensionPackage.version, "0.2.2");
-  assert.equal(extensionPackage.contributes.configuration.properties["codexProjectChatExporter.outputDirectory"].description, "Absolute local folder where Codex exports are written. If empty, the extension asks for a folder for every export. A selected folder applies only to that export.");
+  assert.equal(extensionPackage.version, "0.2.31");
+  assert.equal(extensionPackage.contributes.configuration.properties["codexProjectChatExporter.outputDirectory"].description, "Absolute local base folder. Each export creates a new dated subfolder inside it. If empty, choose a base folder for each export.");
   assert.equal(extensionPackage.publisher, "ann-diana");
   assert.equal(extensionPackage.name, "codex-project-chat-exporter-vscode");
   assert.equal(extensionPackage.pricing, "Free");

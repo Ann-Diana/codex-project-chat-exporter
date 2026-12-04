@@ -5,7 +5,6 @@ import { createHash, randomUUID } from "node:crypto";
 import os from "node:os";
 import path from "node:path";
 import { performance } from "node:perf_hooks";
-import readline from "node:readline";
 import { Writable } from "node:stream";
 import { finished } from "node:stream/promises";
 import { fileURLToPath, pathToFileURL } from "node:url";
@@ -30,7 +29,6 @@ import {
 } from "../lib/document-model.mjs";
 import {
   buildDeterministicDocx,
-  imageDimensions,
   resolveVerifiedAsset,
   validateCanonicalDocx,
 } from "../lib/docx-renderer.mjs";
@@ -234,6 +232,9 @@ function formatErrorWithHints(error) {
 async function exportArchive(options = {}) {
   const scope = options.scope || (options.workspacePath ? "project" : "all");
   const context = createExportContext(argsFromExportOptions(options), options.cwd || process.cwd(), {
+    createExportSubdirectory: options.createExportSubdirectory === true,
+    onConfirmSources: options.onConfirmSources,
+    onConfirmHistoryProject: options.onConfirmHistoryProject,
     onProgress: options.onProgress,
     progressThrottleMs: options.progressThrottleMs,
     onDiagnostic: options.onDiagnostic,
@@ -263,6 +264,10 @@ function argsFromExportOptions(options) {
     next["recorded-project"] = options.recordedProjectPath || "";
   } else next.project = options.workspacePath || options.projectFilter || "";
   if (options.recordedProjectPath !== undefined && scope !== "recorded-project") throw new ExportError("INVALID_PROJECT_SELECTION", "recordedProjectPath requires recorded-project scope");
+  if (options.historyProjects !== undefined) {
+    if (!Array.isArray(options.historyProjects) || options.historyProjects.some(cwd => !historyProjectIdentity(cwd))) throw new ExportError("INVALID_PROJECT_SELECTION", "History projects must be absolute recorded paths");
+    next["history-project"] = [...options.historyProjects];
+  }
   if (options.outputDirectory) next.out = options.outputDirectory;
   if (options.codexHome) next["codex-home"] = options.codexHome;
   if (options.sessionsDir) next["sessions-dir"] = options.sessionsDir;
@@ -298,6 +303,9 @@ function createExportContext(args = {}, cwd = process.cwd(), runtimeOptions = {}
   const exportFormats = Object.freeze({ ...EXPORT_PROFILES[exportProfile], docx: documentFormats.includes("docx"), pdf: documentFormats.includes("pdf"), ...ADDITIONAL_EXPORT_FORMATS });
   return Object.freeze({
     args: Object.freeze({ ...args }),
+    createExportSubdirectory: runtimeOptions.createExportSubdirectory === true,
+    onConfirmSources: runtimeOptions.onConfirmSources,
+    onConfirmHistoryProject: runtimeOptions.onConfirmHistoryProject,
     codexHome,
     sessionsDir,
     archivedSessionsDir,
@@ -394,9 +402,24 @@ async function runCommand(context, { print }) {
       ? new ExportError("EXPORT_CANCELLED", "Export cancelled")
       : error;
   }
+  if (failure && runState.reservedOutput) {
+    const reserved = runState.reservedOutput;
+    if (failure.code === "EXPORT_DESTINATION_COLLISION") {
+      failure.outputDirectory = reserved.absolutePath;
+      failure.outputIdentity = reserved.identity;
+    }
+    // An early cancellation or preflight failure can leave an empty reservation.
+    // Keep incomplete generations, foreign contents, and replaced directories.
+    const current = await inspectSeparatedPath(reserved.absolutePath, { allowMissing: true, rejectAliases: true, requireDirectory: true }).catch(() => null);
+    if (sameReliableFileIdentity(current, reserved)) {
+      await fsp.rmdir(reserved.absolutePath).catch(error => {
+        if (!["ENOTEMPTY", "EEXIST", "ENOENT"].includes(error?.code)) throw error;
+      });
+    }
+  }
   if (profiler && runState.sourceProtection) {
     const profile = profiler.finish({ status: failure ? "FAILED" : "COMPLETED", errorCode: failure?.code || "" });
-    await assertPerformanceProfileSeparated(performanceProfilePath, context.outputDir, runState.sourceProtection);
+    await assertPerformanceProfileSeparated(performanceProfilePath, runState.reservedOutput?.absolutePath || context.outputDir, runState.sourceProtection);
     await ensureSeparatedOutputDirectory(path.dirname(performanceProfilePath), runState.sourceProtection, { rejectSourceDescendants: false });
     await writeSeparatedOutputFile(performanceProfilePath, runState.sourceProtection, (handle) => handle.writeFile(`${JSON.stringify(profile, null, 2)}\n`, "utf8"));
     if (result) {
@@ -417,7 +440,6 @@ async function runCommandInternal(context, { print, profiler, runState }) {
     sessionIndexPath,
     pathStyle,
     markdownDirName,
-    outputDir,
     projectFilter,
     exportAll,
     copyRaw,
@@ -431,6 +453,7 @@ async function runCommandInternal(context, { print, profiler, runState }) {
     progressReporter,
     diagnosticReporter,
   } = context;
+  let outputDir = context.outputDir;
   const coreStartedAt = performance.now();
   const runtimeTimings = {
     discovery_ms: 0,
@@ -481,20 +504,15 @@ async function runCommandInternal(context, { print, profiler, runState }) {
   files.sort((a, b) => a.file.localeCompare(b.file));
   const sourceProtection = await createSourceProtection(files, locations, [sessionIndexPath], context.abortSignal);
   runState.sourceProtection = sourceProtection;
-  const plainPaths = new Set(files.filter((entry) => !isCompressedRolloutPath(entry.file)).map((entry) => normalizePathForCompare(entry.file)));
-  const shadowedFiles = [];
-  const exportableFiles = [];
-  for (const entry of files) {
-    const shadowedBy = isCompressedRolloutPath(entry.file) ? entry.file.slice(0, -4) : "";
-    if (shadowedBy && plainPaths.has(normalizePathForCompare(shadowedBy))) {
-      const stat = await fsp.stat(entry.file, { bigint: true });
-      if (!stat.isFile() || !reliableFileIdentity(stat)) throw new ExportError("UNSAFE_SESSION_SOURCE", "A shadowed compressed session source is not a stable regular file");
-      shadowedFiles.push(Object.freeze({ ...entry, shadowedBy, sizeBytes: stat.size.toString() }));
-    } else {
-      exportableFiles.push(entry);
-    }
+  const { exportableFiles, shadowedFiles } = partitionRolloutSources(files);
+  for (const entry of shadowedFiles) {
+    const stat = await fsp.stat(entry.file, { bigint: true });
+    if (!stat.isFile() || !reliableFileIdentity(stat)) throw new ExportError("UNSAFE_SESSION_SOURCE", "A shadowed compressed session source is not a stable regular file");
+    entry.sizeBytes = stat.size.toString();
   }
-  if (!listOnly && !listSessionsOnly && !diagnoseOnly) {
+  if (!listOnly && !listSessionsOnly && !diagnoseOnly && context.createExportSubdirectory) {
+    await probeExportBase(outputDir, sourceProtection, context);
+  } else if (!listOnly && !listSessionsOnly && !diagnoseOnly) {
     await assertSeparatedExportRoot(outputDir, locations.map((location) => location.root));
     await ensureSeparatedOutputDirectory(outputDir, sourceProtection);
     await probeHardLinkSupport(outputDir, { io: context.assetStoreOptions.preflightIo, abortSignal: context.abortSignal });
@@ -558,7 +576,7 @@ async function runCommandInternal(context, { print, profiler, runState }) {
 
   if (listOnly) {
     throwIfExportAborted(context.abortSignal);
-    const projectInventory = recordedProjectInventory(metas);
+    const projectInventory = recordedProjectInventory(metas, physicalInventory.registryEntries);
     if (print) printProjectList(metas, context);
     return { projects: metas.length, locations, projectInventory, sessionCount: metas.length };
   }
@@ -591,7 +609,7 @@ async function runCommandInternal(context, { print, profiler, runState }) {
     : matchesProject(meta.cwd, projectFilter))));
   const requestedSelection = context.recordedProjectSelection && !projectFilter;
   if ((requestedSelection || !selected.length) && typeof context.onSelectRecordedProject === "function") {
-    const projects = recordedProjectInventory(metas);
+    const projects = recordedProjectInventory(metas, physicalInventory.registryEntries);
     const chosen = await context.onSelectRecordedProject(Object.freeze({ projects, reason: requestedSelection ? "requested" : "no-match" }));
     if (chosen === null || chosen === undefined) throw new ExportError("EXPORT_CANCELLED", "Recorded-project selection was cancelled");
     const chosenProject = typeof chosen === "string"
@@ -609,22 +627,56 @@ async function runCommandInternal(context, { print, profiler, runState }) {
   if (inventoryEntries.some((meta) => meta.discoverySnapshot?.firstRecordTruncated)) {
     throw new ExportError("SESSION_METADATA_LIMIT_EXCEEDED", "Session metadata exceeds the bounded discovery limit and cannot be classified safely");
   }
-  if (selected.some((meta) => meta.compressed)) {
-    throw new ExportError("COMPRESSED_ROLLOUT_UNSUPPORTED", "Compressed Codex rollout export is not supported by archive format version 1");
-  }
   assertSelectedSourceRelations(selected);
-  selected = await Promise.all(selected.map(async (meta) => ({
-    ...meta,
-    historyPlan: await resolveHistoryPlan(meta, historyRegistry, context.abortSignal),
-  })));
+  const compressedSources = new Map();
+  const allowedProjects = new Set([...selected.map(entry => entry.cwd), ...(args["history-project"] || [])].map(historyProjectIdentity).filter(Boolean));
+  async function authorizePredecessor(entry) {
+    if (exportAll) return;
+    const id = historyProjectIdentity(entry.cwd);
+    if (!id) throw new ExportError("HISTORY_PROJECT_UNKNOWN", "The project of a referenced history source cannot be established.");
+    if (allowedProjects.has(id)) return;
+    if (!context.onConfirmHistoryProject) throw new ExportError("HISTORY_PROJECT_CONFIRMATION_REQUIRED", "Referenced history belongs to another project: " + JSON.stringify(entry.cwd) + ". Review it and use --history-project with its exact recorded path to include its referenced history.");
+    const accepted = await context.onConfirmHistoryProject(entry.cwd);
+    throwIfExportAborted(context.abortSignal);
+    if (accepted !== true) throw new ExportError("EXPORT_CANCELLED", "Additional history project was not confirmed.");
+    allowedProjects.add(id);
+  }
+  const planned = [];
+  for (const candidate of selected) {
+    const meta = await verifyCompressedSource(candidate, compressedSources, context.abortSignal);
+    const historyPlan = await resolveHistoryPlan(meta, historyRegistry, context.abortSignal, compressedSources, authorizePredecessor);
+    planned.push({ ...meta, historyPlan });
+  }
+  selected = planned;
   profiler?.setCounts({ exportedSessions: selected.length });
 
   if (exactSelection) {
     for (const meta of selected) await assertDiscoveryMetadataUnchanged(meta, context.abortSignal);
   }
 
-  await assertSeparatedExportRoot(outputDir, locations.map((location) => location.root));
-  await ensureSeparatedOutputDirectory(outputDir, sourceProtection);
+  if (context.createExportSubdirectory) {
+    if (context.onConfirmSources) {
+      const sources = indexSourceDependencies(physicalInventory.registryEntries)(selected);
+      const hash = createHash("sha256").update(inventoryFingerprint(sources));
+      // Full-parse inventories already bind content, but also bind file replacement and timestamps.
+      for (const file of [...sources.keys()].sort()) {
+        throwIfExportAborted(context.abortSignal);
+        if (!sources.get(file).discoverySnapshot) hash.update(JSON.stringify(historySourceVersion(await fsp.stat(file, { bigint: true }))));
+      }
+      context.onConfirmSources(hash.digest("hex"));
+    }
+    throwIfExportAborted(context.abortSignal);
+    runState.reservedOutput = await reserveExportSubdirectory(outputDir, sourceProtection, context);
+    outputDir = runState.reservedOutput.absolutePath;
+    context = Object.freeze({ ...context, outputDir });
+    await probeHardLinkSupport(outputDir, { io: context.assetStoreOptions.preflightIo, abortSignal: context.abortSignal });
+    const current = await inspectSeparatedPath(outputDir, { rejectAliases: true, requireDirectory: true, requireReliableIdentity: true });
+    if (!sameReliableFileIdentity(current, runState.reservedOutput)) throw new ExportError("UNSAFE_EXPORT_PATH", "The new export folder changed before use");
+    throwIfExportAborted(context.abortSignal);
+  } else {
+    await assertSeparatedExportRoot(outputDir, locations.map((location) => location.root));
+    await ensureSeparatedOutputDirectory(outputDir, sourceProtection);
+  }
   const exportLock = await acquireExportLock(outputDir, sourceProtection);
   let assetStore = null;
   try {
@@ -648,7 +700,7 @@ async function runCommandInternal(context, { print, profiler, runState }) {
   if (exportFormats.markdown) plannedPaths.push("index.md");
   if (copyRaw) plannedPaths.push(...tasks.map((task) => task.rawRel));
   plannedPaths.push(...historyClosure.derivedSnapshots.map((entry) => entry.snapshotFile));
-  const generation = await beginExportGeneration(outputDir, sourceProtection, { plannedPaths, abortSignal: context.abortSignal });
+  const generation = await beginExportGeneration(outputDir, sourceProtection, { plannedPaths, reservedOutput: runState.reservedOutput, abortSignal: context.abortSignal });
 
   if (exportFormats.markdown) await ensureSeparatedOutputDirectory(path.join(outputDir, markdownDirName), sourceProtection);
   if (exportFormats.docx) await ensureSeparatedOutputDirectory(path.join(outputDir, "docx"), sourceProtection);
@@ -691,7 +743,7 @@ async function runCommandInternal(context, { print, profiler, runState }) {
     if (copyRaw) {
       await ensureSeparatedOutputDirectory(path.join(outputDir, "raw", projectDir), sourceProtection);
       const rawPath = path.join(outputDir, rawRel);
-      const verifyPublishedSnapshot = (exportFormats.markdown || exportFormats.docx || exportFormats.pdf) && !needsCompleteInventory
+      const verifyPublishedSnapshot = (exportFormats.markdown || exportFormats.docx || exportFormats.pdf) && !needsCompleteInventory && !meta.compressed
         ? async (publishedPath) => {
             const parseStart = performance.now();
             const parsedMeta = await readSessionMeta(publishedPath, {
@@ -720,7 +772,7 @@ async function runCommandInternal(context, { print, profiler, runState }) {
         diagnostic: diagnosticReporter,
         diagnosticContext,
         routingSnapshot: meta.routingSnapshot,
-        requiredSourceSha256: exactSelection ? meta.routingSnapshot?.sha256 || meta.fileSha256 : undefined,
+        requiredSourceSha256: meta.compressedProof?.physicalSha256 || (exactSelection ? meta.routingSnapshot?.sha256 || meta.fileSha256 : undefined),
         verifyPublishedSnapshot,
         generation,
         abortSignal: context.abortSignal,
@@ -745,7 +797,7 @@ async function runCommandInternal(context, { print, profiler, runState }) {
       sourceMeta: { ...task.meta, sourceOriginalFile: task.meta.file },
       onProjectionLifecycle: context.projectionLifecycleObserver,
     });
-    const expectedSha256 = copyRaw ? task.snapshot?.sha256 : task.meta.fileSha256;
+    const expectedSha256 = task.meta.compressedProof?.logicalSha256 || (copyRaw ? task.snapshot?.sha256 : task.meta.fileSha256);
     if (!task.meta.historyPlan?.inherited && expectedSha256 && task.assetSnapshot.sha256 !== expectedSha256) throw new ExportError("SOURCE_CHANGED_DURING_EXPORT", "Session content changed before its assets were collected");
   }
   runtimeTimings.assets_ms = roundMs(performance.now() - assetsStartedAt);
@@ -756,9 +808,18 @@ async function runCommandInternal(context, { print, profiler, runState }) {
   throwIfExportAborted(context.abortSignal);
   const processingStartedAt = performance.now();
   const rows = [];
+  const guardianViews = new Map();
+  const origins = new Map();
+  for (const { assetSnapshot: { guardianOrigin } } of tasks) {
+    const id = guardianOrigin.sessionId;
+    origins.set(id, origins.has(id) ? null : guardianOrigin);
+  }
+  const roots = new Map();
   for (const task of tasks) {
     throwIfExportAborted(context.abortSignal);
-    rows.push(await processExportTask(task, titleIndex, profiler, context, sourceProtection, generation, assetStore));
+    const { row, readingView } = await processExportTask(task, titleIndex, profiler, context, sourceProtection, generation, assetStore);
+    rows.push(row);
+    if (isConfirmedGuardian(task.assetSnapshot.guardianOrigin, origins, roots)) guardianViews.set(row, readingView);
   }
   runtimeTimings.processing_ms = roundMs(performance.now() - processingStartedAt);
 
@@ -770,7 +831,7 @@ async function runCommandInternal(context, { print, profiler, runState }) {
   throwIfExportAborted(context.abortSignal);
   const indexesManifestStartedAt = performance.now();
   diagnosticReporter("indexes_and_manifest_start");
-  const manifest = await writeIndexFiles(outputDir, rows, profiler, context, sourceProtection, generation, assetPublication.summary, assetStore);
+  const manifest = await writeIndexFiles(outputDir, rows, profiler, context, sourceProtection, generation, assetPublication.summary, assetStore, guardianViews);
   const summaryStart = performance.now();
   diagnosticReporter("summary_start");
   await writeSummary(outputDir, rows, context, sourceProtection, generation, assetPublication.summary, logicalProjects);
@@ -796,6 +857,15 @@ async function runCommandInternal(context, { print, profiler, runState }) {
   throwIfExportAborted(context.abortSignal);
   diagnosticReporter("finalization_start", { sessions: rows.length });
   throwIfExportAborted(context.abortSignal);
+  const usedSources = indexSourceDependencies(physicalInventory.registryEntries)(selected);
+  for (const source of usedSources.values()) {
+    throwIfExportAborted(context.abortSignal);
+    const expected = source.discoverySnapshot;
+    if (expected) {
+      const current = await fsp.stat(source.file, { bigint: true }).catch(() => null);
+      if (!matchesDiscoveryStat(current, expected)) throw new ExportError("SOURCE_CHANGED_DURING_EXPORT", "An inventoried session source changed before export completion");
+    }
+  }
   await completeExportGeneration(generation);
   verificationElapsedMs += performance.now() - finalVerificationStartedAt;
   runtimeTimings.verification_ms = roundMs(verificationElapsedMs);
@@ -860,7 +930,68 @@ function printExportResult(result, context) {
   nextSteps.push("Keep assets/ and both manifests private until they have been reviewed.");
   nextSteps.forEach((step, index) => console.log(`${index + 1}. ${step}`));
 }
-function recordedProjectInventory(metas) {
+function partitionRolloutSources(files) {
+  const plain = new Set(files.filter(entry => !isCompressedRolloutPath(entry.file)).map(entry => normalizePathForCompare(entry.file)));
+  const exportableFiles = [];
+  const shadowedFiles = [];
+  for (const entry of files) {
+    const sibling = isCompressedRolloutPath(entry.file) && entry.file.slice(0, -4);
+    if (sibling && plain.has(normalizePathForCompare(sibling))) shadowedFiles.push({ ...entry, shadowedBy: sibling });
+    else exportableFiles.push(entry);
+  }
+  return { exportableFiles, shadowedFiles };
+}
+
+async function summarizeRecordedSources(entries, abortSignal) {
+  const inventory = await analyzePhysicalSourceInventory(entries, abortSignal);
+  return Object.freeze({ projects: recordedProjectInventory(inventory.metas, inventory.registryEntries), sessionCount: inventory.metas.length });
+}
+
+function indexSourceDependencies(entries) {
+  const byPath = new Map(entries.map(entry => [entry.file, entry]));
+  const byRollout = new Map();
+  for (const entry of entries) {
+    const id = entry.rolloutId?.toLowerCase();
+    if (!id) continue;
+    if (!byRollout.has(id)) byRollout.set(id, []);
+    byRollout.get(id).push(entry);
+  }
+  return function dependencies(selected) {
+    const pending = [...selected];
+    const sources = new Map();
+    const groups = new Set();
+    while (pending.length) {
+      const entry = pending.pop();
+      if (sources.has(entry.file)) continue;
+      sources.set(entry.file, entry);
+      const group = entry.physicalSourceGroup;
+      if (group && !groups.has(group)) {
+        groups.add(group);
+        for (const member of group.members) {
+          const peer = byPath.get(member.file);
+          if (peer) pending.push(peer);
+        }
+      }
+      for (const parent of byRollout.get(String(entry.historyBase?.thread_id || "").toLowerCase()) || []) pending.push(parent);
+    }
+    return sources;
+  };
+}
+
+function inventoryFingerprint(sources) {
+  const hash = createHash("sha256");
+  for (const file of [...sources.keys()].sort()) {
+    const entry = sources.get(file);
+    const snapshot = entry.discoverySnapshot;
+    const member = physicalGroupMember(entry, file);
+    hash.update(JSON.stringify([file, entry.storage, entry.id, snapshot?.identity, snapshot?.sizeBytes,
+      snapshot?.mtimeNs, snapshot?.ctimeNs, snapshot?.firstRecordSha256, member?.proof?.sha256, entry.fileSha256]));
+  }
+  return hash.digest("hex");
+}
+
+function recordedProjectInventory(metas, entries = metas) {
+  const dependencies = indexSourceDependencies(entries);
   const groups = new Map();
   for (const meta of metas) {
     if (typeof meta.cwd !== "string" || !meta.cwd) continue;
@@ -868,10 +999,11 @@ function recordedProjectInventory(metas) {
     const identity = recordedPathIdentity(recordedPath) || `literal\0${recordedPath}`;
     let group = groups.get(identity);
     if (!group) {
-      group = { recordedPaths: new Set(), sessionCount: 0, activeSessionCount: 0, archivedSessionCount: 0, sourceBytes: 0, firstSessionAt: "", lastSessionAt: "" };
+      group = { selected: [], recordedPaths: new Set(), sessionCount: 0, activeSessionCount: 0, archivedSessionCount: 0, sourceBytes: 0, firstSessionAt: "", lastSessionAt: "" };
       groups.set(identity, group);
     }
     if (recordedPath) group.recordedPaths.add(recordedPath);
+    group.selected.push(meta);
     group.sessionCount++;
     group[meta.storage === "archived" ? "archivedSessionCount" : "activeSessionCount"]++;
     group.sourceBytes += Number.isSafeInteger(meta.fileSize) && meta.fileSize > 0 ? meta.fileSize : 0;
@@ -884,6 +1016,7 @@ function recordedProjectInventory(metas) {
   return Object.freeze([...groups.values()].map((group) => {
     const recordedPaths = Object.freeze([...group.recordedPaths].sort((left, right) => left.localeCompare(right)));
     return Object.freeze({
+      sourceFingerprint: inventoryFingerprint(dependencies(group.selected)),
       cwd: recordedPaths[0],
       recordedPaths,
       sessionCount: group.sessionCount,
@@ -908,7 +1041,7 @@ function observeRecordedTimestamp(meta, value) {
 function parseArgs(argv) {
   const parsed = {};
   const flagArgs = new Set(["all", "include-tools", "no-raw", "no-redact-markdown", "no-archived", "list", "list-sessions", "diagnose", "help", "version", "readable-paths", "allow-output-in-tool-dir"]);
-  const valueArgs = new Set(["project", "recorded-project", "out", "codex-home", "sessions-dir", "archived-dir", "session-index", "performance-profile", "profile", "format", "report-format"]);
+  const valueArgs = new Set(["project", "recorded-project", "history-project", "out", "codex-home", "sessions-dir", "archived-dir", "session-index", "performance-profile", "profile", "format", "report-format"]);
   for (let i = 0; i < argv.length; i += 1) {
     const arg = argv[i];
     if (arg === "-h") {
@@ -926,7 +1059,10 @@ function parseArgs(argv) {
     } else if (valueArgs.has(name)) {
       const value = argv[i + 1];
       if (!value || value.startsWith("--")) throw cliUsageError("CLI_MISSING_VALUE", `Argument --${name} needs a value.`);
-      parsed[name] = value;
+      if (name === "history-project") {
+        if (!historyProjectIdentity(value)) throw cliUsageError("CLI_UNSUPPORTED_VALUE", "--history-project requires an absolute recorded path.");
+        (parsed[name] ||= []).push(value);
+      } else parsed[name] = value;
       i += 1;
     } else {
       throw cliUsageError("CLI_UNKNOWN_OPTION", `Unknown option: --${name}`);
@@ -986,7 +1122,37 @@ async function createHistoryRegistry(entries, abortSignal) {
   return Object.freeze({ byRolloutId });
 }
 
-async function resolveHistoryPlan(meta, registry, abortSignal) {
+async function verifyCompressedSource(source, cache, abortSignal) {
+  if (!source.compressed) return source;
+  let proof = cache.get(source.file);
+  if (!proof) {
+    await assertDiscoveryMetadataUnchanged(source, abortSignal);
+    const before = await fsp.stat(source.file, { bigint: true });
+    if (source.discoverySnapshot && !matchesDiscoveryStat(before, source.discoverySnapshot)) throw new ExportError("SOURCE_CHANGED_DURING_EXPORT", "Compressed source changed after discovery");
+    const sourceVersion = historySourceVersion(before);
+    const physical = createHash("sha256");
+    const logical = createHash("sha256");
+    let logicalSize = 0n;
+    const stream = createRolloutReadStream(source.file, { signal: abortSignal, onPhysicalChunk: chunk => physical.update(chunk) });
+    for await (const chunk of stream) {
+      throwIfExportAborted(abortSignal);
+      logical.update(chunk);
+      logicalSize += BigInt(chunk.length);
+    }
+    await assertHistorySourceVersion({ file: source.file, sourceVersion });
+    proof = { sourceVersion, physicalSha256: physical.digest("hex"), logicalSha256: logical.digest("hex"), logicalSize: String(logicalSize) };
+    const member = physicalGroupMember(source, source.file);
+    if (member?.proof && member.proof.sha256 !== proof.physicalSha256) throw new ExportError("SOURCE_CHANGED_DURING_EXPORT", "Compressed source differs from its inventory hash");
+    cache.set(source.file, proof);
+  }
+  return { ...source, compressedProof: proof };
+}
+
+function historySourceVersion(stat) {
+  return Object.freeze({ identity: reliableFileIdentity(stat), size: String(stat.size), mtimeNs: String(stat.mtimeNs), ctimeNs: String(stat.ctimeNs) });
+}
+
+async function resolveHistoryPlan(meta, registry, abortSignal, compressedSources, authorizePredecessor) {
   if (!meta.historyBase) return null;
   if (meta.historyMode !== "paginated") throw new ExportError("HISTORY_MODE_INVALID", "A history reference requires paginated history mode");
   const childRolloutId = meta.rolloutId || extractRolloutIdFromFilename(meta.file);
@@ -997,10 +1163,13 @@ async function resolveHistoryPlan(meta, registry, abortSignal) {
   while (current.historyBase) {
     throwIfExportAborted(abortSignal);
     const boundary = normalizedHistoryBoundary(current.historyBase);
-    const candidates = registry.byRolloutId.get(boundary.threadId.toLowerCase()) || [];
+    const candidates = [];
+    for (const entry of registry.byRolloutId.get(boundary.threadId.toLowerCase()) || []) {
+      await authorizePredecessor(entry);
+      candidates.push(await verifyCompressedSource(entry, compressedSources, abortSignal));
+    }
     if (!candidates.length) throw new ExportError("HISTORY_PARENT_MISSING", "A referenced paginated history source is missing", { relationStatus: "REFERENCED_SOURCE_MISSING" });
     if (seen.has(boundary.threadId.toLowerCase())) throw new ExportError("HISTORY_REFERENCE_CYCLE", "A paginated history reference cycle was detected", { relationStatus: "REFERENCE_CYCLE" });
-    if (candidates.some((candidate) => candidate.compressed)) throw new ExportError("COMPRESSED_ROLLOUT_UNSUPPORTED", "Compressed Codex rollout export is not supported by archive format version 1");
     let source;
     let validation;
     let prefixAliases = [];
@@ -1023,7 +1192,6 @@ async function resolveHistoryPlan(meta, registry, abortSignal) {
       validation = verified.find((entry) => normalizePathForCompare(entry.source.file) === normalizePathForCompare(source.file)).validation;
       prefixAliases = verified.filter((entry) => normalizePathForCompare(entry.source.file) !== normalizePathForCompare(source.file));
     }
-    if (source.compressed) throw new ExportError("COMPRESSED_ROLLOUT_UNSUPPORTED", "Compressed Codex rollout export is not supported by archive format version 1");
     const sourceRolloutId = source.rolloutId.toLowerCase();
     seen.add(sourceRolloutId);
     if (source.historyMode !== "paginated") throw new ExportError("HISTORY_MODE_INVALID", "Every source in a paginated history chain must use paginated history mode");
@@ -1070,6 +1238,7 @@ function isSafeHistoryIdentifier(value) {
 
 async function validateHistoryBoundary(source, boundary, abortSignal) {
   const before = await fsp.stat(source.file, { bigint: true });
+  if (source.discoverySnapshot && !matchesDiscoveryStat(before, source.discoverySnapshot)) throw new ExportError("SOURCE_CHANGED_DURING_EXPORT", "History project metadata changed after discovery");
   const beforeIdentity = reliableFileIdentity(before);
   if (!before.isFile() || !beforeIdentity) throw new ExportError("UNSAFE_SESSION_SOURCE", "A referenced history source is not a stable regular file");
   const prefix = createRolloutPrefixStream(source.file, boundary.endByteOffset, { signal: abortSignal });
@@ -1113,7 +1282,8 @@ async function validateHistoryBoundary(source, boundary, abortSignal) {
     if (error instanceof ExportError || error?.code === "EXPORT_CANCELLED") throw error;
     const sourceError = errorCauseWithCode(error, "HISTORY_BYTE_OFFSET_OUT_OF_RANGE");
     if (sourceError) throw new ExportError(sourceError.code, sourceError.message);
-    if (isCompressedRolloutPath(source.file)) throw new ExportError("COMPRESSED_ROLLOUT_INVALID", "A compressed Codex rollout could not be decoded");
+    const compressionError = errorCauseWithCode(error, "COMPRESSED_ROLLOUT_INVALID");
+    if (compressionError) throw compressionError;
     throw new ExportError("HISTORY_BOUNDARY_NOT_RECORD_ALIGNED", "A history byte boundary does not end at a complete JSONL record");
   } finally {
     prefix.destroy();
@@ -1124,7 +1294,7 @@ async function validateHistoryBoundary(source, boundary, abortSignal) {
   const expectedSourceMetadataOrdinal = source.historyBase?.end_ordinal_exclusive ?? 0;
   if (firstOrdinal !== expectedSourceMetadataOrdinal) throw new ExportError("HISTORY_SOURCE_ORDINAL_MISMATCH", "A referenced paginated source starts at an unexpected rollout ordinal");
   const after = await fsp.stat(source.file, { bigint: true });
-  const sourceVersion = Object.freeze({ identity: beforeIdentity, size: before.size.toString(), mtimeNs: before.mtimeNs.toString() });
+  const sourceVersion = historySourceVersion(before);
   if (!matchesHistorySourceVersion(after, sourceVersion)) throw new ExportError("SOURCE_CHANGED_DURING_EXPORT", "A referenced history source changed while its boundary was validated");
   return Object.freeze({ sha256: hash.digest("hex"), sourceVersion, recordCount });
 }
@@ -1133,7 +1303,8 @@ function matchesHistorySourceVersion(stat, expected) {
   return Boolean(stat?.isFile?.()
     && reliableFileIdentity(stat) === expected?.identity
     && stat.size.toString() === expected?.size
-    && stat.mtimeNs.toString() === expected?.mtimeNs);
+    && stat.mtimeNs.toString() === expected?.mtimeNs
+    && stat.ctimeNs.toString() === expected?.ctimeNs);
 }
 
 async function assertHistorySourceVersion(segment) {
@@ -1200,7 +1371,7 @@ async function* streamLogicalSessionRecords(source, options = {}) {
   const childBefore = await fsp.stat(plan.child.file, { bigint: true });
   const childIdentity = reliableFileIdentity(childBefore);
   if (!childBefore.isFile() || !childIdentity) throw new ExportError("UNSAFE_SESSION_SOURCE", "A paginated child source is not a stable regular file");
-  const childSourceVersion = Object.freeze({ identity: childIdentity, size: childBefore.size.toString(), mtimeNs: childBefore.mtimeNs.toString() });
+  const childSourceVersion = historySourceVersion(childBefore);
   let childMeta = null;
   for await (const record of streamSessionRecords(plan.child.file, { ...options, beforeRecordCommit: undefined, onRecordAbort: undefined, summary: createSessionReaderSummary(), calculateSha256: false })) {
     if (record.item?.type !== "session_meta") throw new ExportError("HISTORY_CHILD_METADATA_INVALID", "A paginated child rollout must begin with session metadata");
@@ -1270,6 +1441,8 @@ async function* streamLogicalSessionRecords(source, options = {}) {
         });
         yield await commit({ item: record.item, attachments: record.attachments }, segment, record.recordNumber);
       }
+      const expectedHash = segment.boundary ? segment.prefixSha256 : segment.compressedProof?.logicalSha256;
+      if (compositeHash && expectedHash && segmentSummary.fileSha256 !== expectedHash) throw new ExportError("SOURCE_CHANGED_DURING_EXPORT", "History segment differs from its validated bytes");
       stable &&= segmentSummary.stable;
       physicalLines += segmentSummary.physicalLineCount;
       invalidRecords += segmentSummary.invalidRecordCount;
@@ -1312,7 +1485,7 @@ function prepareHistoryClosure(tasks, copyRaw) {
       let snapshotFile = "";
       if (copyRaw && selectedParent) {
         snapshotKind = "SELECTED_FULL_SOURCE";
-        snapshotFile = selectedParent.rawRel.replaceAll("\\", "/");
+        snapshotFile = toPosixPath(selectedParent.rawRel);
       } else if (copyRaw) {
         snapshotKind = "DERIVED_EXACT_PREFIX";
         const key = `${segment.rolloutId.toLowerCase()}\0${segment.boundary.endByteOffset}`;
@@ -1325,14 +1498,14 @@ function prepareHistoryClosure(tasks, copyRaw) {
           };
           derivedByKey.set(key, derived);
         }
-        snapshotFile = derived.snapshotFile.replaceAll("\\", "/");
+        snapshotFile = toPosixPath(derived.snapshotFile);
       }
       closureSegments.push(Object.freeze({
         rollout_id: segment.rolloutId,
         thread_id: extractSessionIdFromFilename(segment.file) || segment.metadataId || segment.id || "",
         storage: segment.storage,
         source_root: segment.storage === "archived" ? "archived_sessions" : "sessions",
-        source_relative_path: validatedSourceRelativePath(segment.file, segment.sourceRootPath).replaceAll("\\", "/"),
+        source_relative_path: validatedSourceRelativePath(segment.file, segment.sourceRootPath),
         source_representation: segment.compressed || isCompressedRolloutPath(segment.file) ? "jsonl_zstd" : "jsonl",
         end_ordinal_exclusive: segment.boundary.endOrdinalExclusive,
         end_byte_offset: segment.boundary.endByteOffset,
@@ -1374,7 +1547,7 @@ async function writeHistoryPrefixSnapshots(entries, outputDir, sourceProtection,
       }
     }, generation);
     const after = await fsp.stat(entry.source.file, { bigint: true });
-    if (reliableFileIdentity(after) !== beforeIdentity || before.size !== after.size || before.mtimeNs !== after.mtimeNs) {
+    if (reliableFileIdentity(after) !== beforeIdentity || before.size !== after.size || before.mtimeNs !== after.mtimeNs || before.ctimeNs !== after.ctimeNs) {
       throw new ExportError("SOURCE_CHANGED_DURING_EXPORT", "A referenced history source changed during prefix publication");
     }
     if (written !== entry.source.boundary.endByteOffset || hash.digest("hex") !== entry.source.prefixSha256) {
@@ -1384,21 +1557,63 @@ async function writeHistoryPrefixSnapshots(entries, outputDir, sourceProtection,
   }
 }
 
-async function readSessionIndex(indexPath, profiler = null, signal = undefined) {
+// Charge bounded physical lines before JSON parsing, then bound the retained index.
+const TITLE_INDEX_LIMITS = Object.freeze({
+  lineBytes: 1024 * 1024, retainedBytes: 32 * 1024 * 1024,
+  idBytes: 4096, titleBytes: 64 * 1024, timestampBytes: 256,
+});
+
+async function readSessionIndex(indexPath, profiler = null, signal = undefined, limits = TITLE_INDEX_LIMITS) {
   const result = new Map();
   throwIfExportAborted(signal);
   if (!fs.existsSync(indexPath)) return result;
-  const indexStat = await fsp.stat(indexPath).catch(() => null);
-  profiler?.addPhase("session_discovery_and_metadata", 0, indexStat?.size || 0, 0);
-  const rl = readline.createInterface({ input: fs.createReadStream(indexPath, { encoding: "utf8", signal }), crlfDelay: Infinity });
-  for await (const line of rl) {
-    throwIfExportAborted(signal);
-    if (!line.trim()) continue;
-    try {
-      const item = JSON.parse(line);
-      if (item.id) result.set(item.id, { threadName: item.thread_name || "", updatedAt: item.updated_at || "" });
-    } catch {}
+  const indexStat = await fsp.stat(indexPath);
+  profiler?.addPhase("session_discovery_and_metadata", 0, indexStat.size, 0);
+  const buffer = Buffer.allocUnsafe(limits.lineBytes);
+  let length = 0;
+  let retainedBytes = 0;
+  function sizeOf(id, threadName, updatedAt) {
+    // Charge each Map entry even when its fields are short.
+    return 128 + Buffer.byteLength(id) + Buffer.byteLength(threadName) + Buffer.byteLength(updatedAt);
   }
+  function consumeLine() {
+    if (!length) return;
+    let item;
+    try { item = JSON.parse(buffer.toString("utf8", 0, length)); } catch { return; }
+    if (!item || !Object.hasOwn(item, "id") || item.id == null || item.id === "") return;
+    const { id, thread_name: title, updated_at: updated } = item;
+    const threadName = title ?? "";
+    const updatedAt = updated ?? "";
+    for (const [value, max] of [[id, limits.idBytes], [threadName, limits.titleBytes], [updatedAt, limits.timestampBytes]]) {
+      if (typeof value !== "string") throw new ExportError("SESSION_INDEX_INVALID_FIELD", "A session index field must be text");
+      if (Buffer.byteLength(value) > max) throw new ExportError("SESSION_INDEX_LIMIT_EXCEEDED", "A session index field exceeds its byte limit");
+    }
+    const previous = result.get(id);
+    if (previous) retainedBytes -= sizeOf(id, previous.threadName, previous.updatedAt);
+    retainedBytes += sizeOf(id, threadName, updatedAt);
+    if (retainedBytes > limits.retainedBytes) throw new ExportError("SESSION_INDEX_LIMIT_EXCEEDED", "The retained session index exceeds its byte limit");
+    // Detach small retained slices from the complete parsed line while preserving UTF-16.
+    const detach = value => Buffer.from(value, "utf16le").toString("utf16le");
+    result.set(detach(id), { threadName: detach(threadName), updatedAt: detach(updatedAt) });
+  }
+  const input = fs.createReadStream(indexPath, { signal });
+  for await (const chunk of input) {
+    throwIfExportAborted(signal);
+    let start = 0;
+    for (let pos = 0; pos <= chunk.length; pos++) {
+      if (pos < chunk.length && chunk[pos] !== 10 && chunk[pos] !== 13) continue;
+      const bytes = pos - start;
+      if (bytes > buffer.length - length) throw new ExportError("SESSION_INDEX_LIMIT_EXCEEDED", "A session index line exceeds its byte limit");
+      chunk.copy(buffer, length, start, pos);
+      length += bytes;
+      if (pos < chunk.length) {
+        consumeLine();
+        length = 0;
+      }
+      start = pos + 1;
+    }
+  }
+  consumeLine();
   return result;
 }
 
@@ -1550,25 +1765,30 @@ const DISCOVERY_FIELD_LIMITS = Object.freeze({
 
 async function readSessionDiscoveryMeta(file, { abortSignal, maxRecordBytes = DISCOVERY_RECORD_MAX_BYTES, io = {} } = {}) {
   if (!Number.isSafeInteger(maxRecordBytes) || maxRecordBytes <= 0) throw new TypeError("maxRecordBytes must be a positive safe integer");
-  throwIfExportAborted(abortSignal);
+  function checkCancellation(bytesRead = 0) {
+    if (abortSignal?.aborted) throw Object.assign(new ExportCancellationError("Export cancelled during discovery"), { bytesRead });
+  }
+  checkCancellation();
   const before = await (io.stat || fsp.stat)(file, { bigint: true });
-  throwIfExportAborted(abortSignal);
+  checkCancellation();
   const beforeIdentity = reliableFileIdentity(before);
   if (!before.isFile() || !beforeIdentity) throw new ExportError("UNSAFE_SESSION_SOURCE", "Session discovery requires a regular source with reliable identity");
   const compressed = isCompressedRolloutPath(file);
   const probe = compressed
     ? { bytesRead: 0, firstRecordPrefixSha256: "", prefixSizeBytes: 0, type: { status: "FOUND", value: "session_meta" } }
     : await probeDiscoveryRecordType(file, { abortSignal, io });
-  throwIfExportAborted(abortSignal);
+  checkCancellation(probe.bytesRead);
   const metadataTypeConfirmed = probe.type.status === "FOUND" && ["session_meta", "turn_context"].includes(probe.type.value);
   const streamed = metadataTypeConfirmed
     ? (compressed
-      ? await streamCompressedDiscoveryRecordFields(file, { abortSignal, maxRecordBytes })
+      ? await streamCompressedDiscoveryRecordFields(file, { abortSignal, maxRecordBytes, size: before.size, io })
       : await streamDiscoveryRecordFields(file, { abortSignal, maxRecordBytes, io }))
     : null;
-  throwIfExportAborted(abortSignal);
+  const bytesRead = probe.bytesRead + (streamed?.bytesRead || 0);
+  checkCancellation(bytesRead);
   const after = await (io.stat || fsp.stat)(file, { bigint: true });
-  if (reliableFileIdentity(after) !== beforeIdentity || before.size !== after.size || before.mtimeNs !== after.mtimeNs) {
+  checkCancellation(bytesRead);
+  if (reliableFileIdentity(after) !== beforeIdentity || before.size !== after.size || before.mtimeNs !== after.mtimeNs || before.ctimeNs !== after.ctimeNs) {
     throw new ExportError("SOURCE_CHANGED_DURING_EXPORT", "Session metadata changed while it was discovered");
   }
   const filenameId = extractSessionIdFromFilename(file);
@@ -1598,26 +1818,38 @@ async function readSessionDiscoveryMeta(file, { abortSignal, maxRecordBytes = DI
     hasSessionMeta: fields?.type === "session_meta",
     fileSize: Number(before.size),
     discoverySnapshot: Object.freeze({
-      bytesRead: probe.bytesRead + (streamed?.bytesRead || 0),
+      bytesRead,
       firstRecordSizeBytes: streamed?.firstRecordSizeBytes ?? probe.prefixSizeBytes,
       firstRecordTruncated: streamed?.truncated === true,
       firstRecordSha256,
       identity: beforeIdentity,
+      ctimeNs: before.ctimeNs.toString(),
       sizeBytes: Number(before.size),
       mtimeNs: before.mtimeNs.toString(),
     }),
   };
 }
 
-async function streamCompressedDiscoveryRecordFields(file, { abortSignal, maxRecordBytes }) {
-  const source = createRolloutReadStream(file, { highWaterMark: DISCOVERY_METADATA_READ_CHUNK_BYTES, signal: abortSignal });
-  const state = { bytesRead: 0, firstRecordSizeBytes: 0, firstChunk: true, truncated: false };
+async function streamCompressedDiscoveryRecordFields(file, { abortSignal, maxRecordBytes, size, io }) {
+  const maxPhysicalBytes = Math.min(maxRecordBytes, DISCOVERY_RECORD_MAX_BYTES) + 128 * 1024;
+  let physicalStream;
+  let physicalClosed;
+  const source = createRolloutReadStream(file, {
+    highWaterMark: DISCOVERY_METADATA_READ_CHUNK_BYTES, signal: abortSignal,
+    maxPhysicalBytes, physicalInputTruncated: size > maxPhysicalBytes, maxFrames: 4096,
+    createPhysicalStream(file, options) {
+      physicalStream = (io.createReadStream || fs.createReadStream)(file, options);
+      physicalClosed = new Promise(resolve => physicalStream.once("close", resolve));
+      return physicalStream;
+    },
+  });
+  const sourceClosed = finished(source, { cleanup: true }).catch(() => {});
+  const state = { firstRecordSizeBytes: 0, firstChunk: true, truncated: false };
   const firstRecordHash = createHash("sha256");
   async function* firstRecordChunks() {
     try {
       for await (const chunk of source) {
         throwIfExportAborted(abortSignal);
-        state.bytesRead += chunk.length;
         const newline = chunk.indexOf(0x0a);
         const part = newline >= 0 ? chunk.subarray(0, newline) : chunk;
         const remaining = maxRecordBytes - state.firstRecordSizeBytes;
@@ -1643,15 +1875,27 @@ async function streamCompressedDiscoveryRecordFields(file, { abortSignal, maxRec
     }
   }
   let fields = null;
-  try { fields = await collectDiscoveryFields(streamJsonlTokens(firstRecordChunks(), { maxStringChunkChars: 256 }), abortSignal); }
-  catch (error) {
-    throwIfExportAborted(abortSignal);
-    if (error instanceof RolloutSourceError || error?.code === "COMPRESSED_ROLLOUT_UNSUPPORTED") throw error;
-    throw new ExportError("COMPRESSED_ROLLOUT_INVALID", "A compressed Codex rollout has an invalid Zstandard or JSONL metadata record");
+  let failure;
+  try {
+    fields = await collectDiscoveryFields(streamJsonlTokens(firstRecordChunks(), { maxStringChunkChars: 256 }), abortSignal);
+  } catch (error) {
+    failure = errorCauseWithCode(error, "SESSION_DISCOVERY_LIMIT_EXCEEDED") || (error instanceof RolloutSourceError ? error
+      : new ExportError("COMPRESSED_ROLLOUT_INVALID", "A compressed Codex rollout has an invalid Zstandard or JSONL metadata record"));
+  } finally {
+    source.destroy();
+    // An outstanding filesystem read may complete after the logical first record.
+    physicalStream?.destroy();
+    await sourceClosed;
+    await physicalClosed;
+  }
+  if (abortSignal?.aborted) failure = new ExportCancellationError("Export cancelled during compressed discovery");
+  if (failure) {
+    failure.bytesRead = physicalStream?.bytesRead || 0;
+    throw failure;
   }
   if (!fields && !state.truncated) throw new ExportError("COMPRESSED_ROLLOUT_INVALID", "A compressed Codex rollout has an invalid JSONL metadata record");
   return {
-    bytesRead: state.bytesRead,
+    bytesRead: physicalStream?.bytesRead || 0,
     fields: state.truncated ? null : fields,
     firstRecordSha256: firstRecordHash.digest("hex"),
     firstRecordSizeBytes: state.firstRecordSizeBytes,
@@ -1803,19 +2047,129 @@ function discoveryFieldForPath(tokenPath) {
   return Object.hasOwn(DISCOVERY_FIELD_LIMITS, field) ? field : "";
 }
 
+function matchesDiscoveryStat(stat, snapshot) {
+  return Boolean(stat?.isFile() && reliableFileIdentity(stat) === snapshot.identity
+    && String(stat.size) === String(snapshot.sizeBytes) && String(stat.mtimeNs) === snapshot.mtimeNs
+    && String(stat.ctimeNs) === snapshot.ctimeNs);
+}
+
 async function assertDiscoveryMetadataUnchanged(meta, abortSignal) {
   const expected = meta.discoverySnapshot;
   if (!expected) return;
   const current = await readSessionDiscoveryMeta(meta.file, { abortSignal });
   const actual = current.discoverySnapshot;
-  if (actual.identity !== expected.identity || actual.sizeBytes !== expected.sizeBytes || actual.mtimeNs !== expected.mtimeNs || actual.firstRecordSha256 !== expected.firstRecordSha256) {
+  if (actual.identity !== expected.identity || actual.sizeBytes !== expected.sizeBytes || actual.mtimeNs !== expected.mtimeNs || actual.ctimeNs !== expected.ctimeNs || actual.firstRecordSha256 !== expected.firstRecordSha256) {
     throw new ExportError("SOURCE_CHANGED_DURING_EXPORT", "Selected session metadata changed after discovery; select the project again");
   }
+}
+
+function ownField(object, key) {
+  return object != null && typeof object === "object" && Object.hasOwn(object, key) ? object[key] : undefined;
+}
+
+// Only the selected rollout identifies the session; a predecessor may have a different origin.
+function observeGuardianOrigin(evidence, item, sourceRecordNumber) {
+  const payload = ownField(item, "payload");
+  const ordinal = ownField(item, "ordinal");
+  if (!payload || typeof payload !== "object" || Array.isArray(payload)) {
+    evidence.identityConflict = true;
+    return;
+  }
+  const id = ownField(payload, "id");
+  const secondaryId = ownField(payload, "session_id");
+  const parentId = ownField(payload, "parent_thread_id");
+  const { sessionId } = evidence;
+  const source = ownField(payload, "source");
+  const subagent = ownField(source, "subagent");
+  const spawnParent = ownField(ownField(subagent, "thread_spawn"), "parent_thread_id");
+  const startOrdinal = ownField(payload, "subagent_history_start_ordinal");
+  // A spawned rollout can physically embed its parent's metadata in its inherited prefix.
+  if (sourceRecordNumber === 1 && ordinal === 0 && id === sessionId && ownField(payload, "history_mode") === "paginated"
+    && usableMetadataIdentifier(parentId) && parentId === spawnParent && parentId === ownField(payload, "forked_from_id")
+    && Number.isSafeInteger(startOrdinal)) {
+    evidence.inheritedUntil = startOrdinal;
+  } else if (sourceRecordNumber > 1 && ordinal === sourceRecordNumber - 1 && ordinal < evidence.inheritedUntil
+    && id === evidence.parentId && usableMetadataIdentifier(secondaryId) && secondaryId === evidence.secondaryId) {
+    return;
+  }
+  for (const parent of [parentId, spawnParent]) {
+    if (parent == null || parent === "") continue;
+    if (!usableMetadataIdentifier(parent) || parent === sessionId || (evidence.parentId && evidence.parentId !== parent)) {
+      evidence.identityConflict = true;
+      return;
+    }
+    evidence.parentId = parent;
+  }
+  if (id === sessionId) evidence.hasPrimaryId = true;
+  if (id != null && id !== sessionId) evidence.identityConflict = true;
+  if (secondaryId != null) {
+    if (!usableMetadataIdentifier(secondaryId) || (evidence.secondaryId && evidence.secondaryId !== secondaryId)
+      || (secondaryId !== sessionId && (id !== sessionId || !usableMetadataIdentifier(parentId)))) {
+      evidence.identityConflict = true;
+      return;
+    }
+    evidence.secondaryId = secondaryId;
+  }
+  const thread = ownField(payload, "thread_source");
+  if (thread === "guardian_review") evidence.confirmed = true;
+  else if (thread != null && thread !== "subagent") evidence.conflicting = true;
+  if (source == null) return;
+  if (typeof source === "string" && ["vscode", "cli", "exec"].includes(source)) {
+    evidence.clientSource = true;
+    return;
+  }
+  if (ownField(subagent, "other") === "guardian" && Object.keys(source).length === 1 && Object.keys(subagent).length === 1) {
+    evidence.guardianSubagent = true;
+  } else {
+    evidence.conflicting = true;
+  }
+}
+
+// A nested rollout can name the root in session_id and its immediate parent in
+// parent_thread_id. Corroborate that chain using only selected rollouts' own metadata.
+// An incomplete chain returns undefined; conflicting evidence or a cycle returns null.
+function verifiedThreadRoot(id, origins, roots) {
+  const path = new Set();
+  let root = null;
+  while (!path.has(id)) {
+    if (roots.has(id)) {
+      root = roots.get(id);
+      break;
+    }
+    const node = origins.get(id);
+    if (node === null || node?.identityConflict) break;
+    if (!node?.hasPrimaryId) {
+      root = undefined;
+      break;
+    }
+    path.add(id);
+    if (!node.parentId) {
+      root = id;
+      break;
+    }
+    id = node.parentId;
+  }
+  for (const childId of Array.from(path).reverse()) {
+    const { parentId, secondaryId } = origins.get(childId);
+    if (root && secondaryId && secondaryId !== childId && secondaryId !== parentId && secondaryId !== root) root = null;
+    roots.set(childId, root);
+  }
+  return root;
+}
+
+function isConfirmedGuardian(origin, origins, roots) {
+  if (origins.get(origin.sessionId) !== origin || origin.identityConflict || origin.conflicting
+    || !(origin.confirmed || origin.guardianSubagent) || (origin.clientSource && origin.guardianSubagent)) return false;
+  const { secondaryId, sessionId, parentId } = origin;
+  const root = parentId ? verifiedThreadRoot(sessionId, origins, roots) : undefined;
+  return root !== null && (!secondaryId || secondaryId === sessionId || secondaryId === parentId || secondaryId === root);
 }
 
 async function collectSessionAssets(file, sessionId, assetStore, exportProfile, includeTools, readerImplementation, readerOptions = {}, abortSignal = undefined, historyPlan = null, coverageOptions = {}) {
   const summary = createSessionReaderSummary();
   const classifier = createSessionEventClassifier();
+  const guardianOrigin = { sessionId, parentId: "", secondaryId: "", inheritedUntil: 0, hasPrimaryId: false, identityConflict: false,
+    confirmed: false, conflicting: false, clientSource: false, guardianSubagent: false };
   const readingSelection = new ReadingAssetSelection({
     includeReplacementHistory: exportProfile !== EXPORT_PROFILE.READABLE,
     includeTools,
@@ -1849,6 +2203,7 @@ async function collectSessionAssets(file, sessionId, assetStore, exportProfile, 
     onAttachmentStart: (info) => assetStore.beginAttachment(info),
     onRecordAbort: (recordNumber) => assetStore.abortRecord(recordNumber),
     beforeRecordCommit: (record, recordNumber) => {
+      if (record.sourceIsChild && ownField(record.item, "type") === "session_meta") observeGuardianOrigin(guardianOrigin, record.item, record.sourceRecordNumber);
       classifier.observe(record.item, recordNumber, record.sourceSessionKind);
       const selection = readingSelection.observe(record.item, recordNumber, readingProjection.record(recordNumber));
       readingProjection.compactStableRecord(recordNumber);
@@ -1875,13 +2230,13 @@ async function collectSessionAssets(file, sessionId, assetStore, exportProfile, 
         selection: readingSelection.retainedCounts(),
       }),
     });
-    return Object.freeze({ coverage: coverageSnapshot, eventAnalysis: null, readingProjection: null, readingSelection: null, sha256: summary.fileSha256, sizeBytes: summary.afterSizeBytes });
+    return Object.freeze({ coverage: coverageSnapshot, guardianOrigin, eventAnalysis: null, readingProjection: null, readingSelection: null, sha256: summary.fileSha256, sizeBytes: summary.afterSizeBytes });
   }
   reportProjectionLifecycle("retained", {
     projection: readingProjection.retainedCounts(),
     selection: readingSelection.retainedCounts(),
   });
-  return Object.freeze({ coverage: coverageSnapshot, eventAnalysis, readingProjection, readingSelection, sha256: summary.fileSha256, sizeBytes: summary.afterSizeBytes });
+  return Object.freeze({ coverage: coverageSnapshot, guardianOrigin, eventAnalysis, readingProjection, readingSelection, sha256: summary.fileSha256, sizeBytes: summary.afterSizeBytes });
 }
 
 async function processExportTask(task, titleIndex, profiler, context, sourceProtection, generation, assetStore) {
@@ -1889,6 +2244,7 @@ async function processExportTask(task, titleIndex, profiler, context, sourceProt
   const { meta, projectDir, projectName, sessionCode, sourceOriginalFilename, rawExportName, rawRel, snapshot, assetSnapshot, parsedSnapshotMeta, metadataAlreadyParsed, historyReference } = task;
   let renderMeta = meta;
   let stats = {
+    readingView: null,
     userMessages: 0,
     assistantMessages: 0,
     subagentInputs: 0,
@@ -1976,7 +2332,7 @@ async function processExportTask(task, titleIndex, profiler, context, sourceProt
 
   const sourceRoot = meta.storage === "archived" ? "archived_sessions" : "sessions";
   const sourceRelativePath = validatedSourceRelativePath(meta.file, meta.sourceRootPath);
-  return {
+  const row = {
     history_reference: historyReference,
     project: renderMeta.cwd || "",
     project_name: projectName || (renderMeta.cwd ? portableBasename(renderMeta.cwd) : ""),
@@ -2007,6 +2363,11 @@ async function processExportTask(task, titleIndex, profiler, context, sourceProt
     ...(exportFormats.pdf ? { pdf_file: pdfRel } : {}),
     raw_export_file: copyRaw ? rawRel : "",
     raw_export_name: copyRaw ? rawExportName : "",
+    ...(meta.compressedProof ? {
+      source_representation: "jsonl_zstd",
+      logical_jsonl_size_bytes: meta.compressedProof.logicalSize,
+      logical_jsonl_sha256: meta.compressedProof.logicalSha256,
+    } : {}),
     raw_sha256: snapshot?.sha256 || "",
     raw_size_bytes: snapshot?.sizeBytes ?? null,
     snapshot_status: copyRaw ? "STABLE" : "NOT_INCLUDED",
@@ -2021,6 +2382,7 @@ async function processExportTask(task, titleIndex, profiler, context, sourceProt
     invalid_jsonl_line_count: documentViewEnabled ? renderMeta.invalidJsonLines : null,
     coverage: createSessionCoverage(task, stats.coverage, context),
   };
+  return { row, readingView: stats.readingView };
 }
 
 function physicalGroupMember(source, file) {
@@ -2044,7 +2406,7 @@ function sourceCoverageClaim(source, file, overrides = {}) {
     _path: file,
     canonical_path: overrides.canonicalPath || "",
     full_file_record_count: overrides.fullFileRecordCount ?? null,
-    full_sha256: proof?.sha256 || overrides.fullSha256 || null,
+    full_sha256: proof?.sha256 || overrides.fullSha256 || (source.file === file ? source.compressedProof?.physicalSha256 : null) || null,
     full_size_bytes: proof?.sizeBytes || overrides.fullSizeBytes || source.sourceVersion?.size || (Number.isSafeInteger(source.fileSize) ? String(source.fileSize) : null),
     identity_evidence: overrides.identityEvidence || null,
     read_ranges: overrides.readRanges || [],
@@ -2112,7 +2474,7 @@ function createSessionCoverage(task, snapshot, context) {
     const prefix = source.boundary || observed.boundary;
     const fullRange = !prefix;
     const fullSha256 = fullRange && normalizePathForCompare(file) === normalizePathForCompare(task.meta.file)
-      ? (task.snapshot?.sha256 || (!task.meta.historyPlan?.inherited ? task.assetSnapshot?.sha256 : "") || "")
+      ? (task.meta.compressedProof?.physicalSha256 || task.snapshot?.sha256 || (!task.meta.historyPlan?.inherited ? task.assetSnapshot?.sha256 : "") || "")
       : "";
     const claim = sourceCoverageClaim(source, file, {
       fullFileRecordCount: fullRange ? observed.recordCount : null,
@@ -2121,7 +2483,7 @@ function createSessionCoverage(task, snapshot, context) {
       readRanges: [{
         kind: prefix ? "REFERENCED_PREFIX" : "FULL_FILE",
         start_byte_offset: "0",
-        end_byte_offset: prefix ? String(prefix.endByteOffset) : (source.sourceVersion?.size || (Number.isSafeInteger(source.fileSize) ? String(source.fileSize) : null)),
+        end_byte_offset: prefix ? String(prefix.endByteOffset) : (source.compressedProof?.logicalSize || source.sourceVersion?.size || (Number.isSafeInteger(source.fileSize) ? String(source.fileSize) : null)),
         record_count: observed.recordCount,
         record_count_basis: "PARSED_READ_RANGE",
         outer_records: { total: observed.recordCount, classifications: { ...observed.outerClassifications }, classification_basis: "PARSED_READ_RANGE" },
@@ -2142,7 +2504,7 @@ function createSessionCoverage(task, snapshot, context) {
           readRanges: [{
             kind: prefix ? "REFERENCED_PREFIX" : "FULL_FILE",
             start_byte_offset: "0",
-            end_byte_offset: prefix ? String(prefix.endByteOffset) : alias.proof.sizeBytes,
+            end_byte_offset: prefix ? String(prefix.endByteOffset) : (source.compressedProof?.logicalSize || alias.proof.sizeBytes),
             record_count: observed.recordCount,
             record_count_basis: "INFERRED_FROM_FULL_BYTE_IDENTITY",
             outer_records: { total: observed.recordCount, classifications: { ...observed.outerClassifications }, classification_basis: "INFERRED_FROM_FULL_BYTE_IDENTITY" },
@@ -3335,6 +3697,70 @@ async function createSourceProtection(files, locations, protectedInputPaths = []
   return Object.freeze({ rootCanonicalPaths, fileCanonicalPaths, fileIdentities });
 }
 
+async function inspectExportBase(base, sourceProtection, context) {
+  const sourceRoots = [context.sessionsDir, context.archivedSessionsDir];
+  const before = await inspectSeparatedPath(base, { allowMissing: true, rejectAliases: true });
+  assertSeparatedFromSources(before, sourceProtection, { rejectSourceDescendants: false });
+  if (isPathInside(before.canonicalPath, context.sessionIndexPath) || sourceRoots.some(root => isPathInside(before.canonicalPath, root))) {
+    throw new ExportError("OUTPUT_OVERLAPS_SOURCE", "The export base folder is inside a session source");
+  }
+  if (before.exists && !before.stat.isDirectory()) throw new ExportError("EXPORT_BASE_UNAVAILABLE", "The selected export base is a file");
+  return before;
+}
+
+// The adapter rechecks its previous source binding before calling exportArchive.
+// Validate the retry destination before that check opens any session stream.
+async function preflightRetryBase(options) {
+  const context = createExportContext(argsFromExportOptions(options), options.cwd || process.cwd(), { abortSignal: options.abortSignal });
+  if (isPathInside(context.outputDir, toolRoot)) throw new ExportError("OUTPUT_IN_TOOL_DIR", "Select an export base outside the exporter folder.");
+  const locations = [context.sessionsDir, context.archivedSessionsDir].filter(root => fs.existsSync(root)).map(root => ({ root }));
+  const protection = await createSourceProtection([], locations, [context.sessionIndexPath], options.abortSignal);
+  await probeExportBase(context.outputDir, protection, context);
+}
+
+async function probeExportBase(base, sourceProtection, context) {
+  let candidate = await inspectExportBase(base, sourceProtection, context);
+  // Probe the destination volume without creating the chosen base or claiming a child.
+  while (!candidate.exists) {
+    candidate = await inspectSeparatedPath(path.dirname(candidate.absolutePath), { allowMissing: true, rejectAliases: true });
+  }
+  await probeHardLinkSupport(candidate.canonicalPath, { io: context.assetStoreOptions.basePreflightIo, abortSignal: context.abortSignal });
+}
+
+async function reserveExportSubdirectory(base, sourceProtection, context) {
+  const { abortSignal, sessionsDir, archivedSessionsDir } = context;
+  const sourceRoots = [sessionsDir, archivedSessionsDir];
+  const before = await inspectExportBase(base, sourceProtection, context);
+  throwIfExportAborted(abortSignal);
+  const parent = await ensureSeparatedOutputDirectory(base, sourceProtection, { rejectSourceDescendants: false });
+  if (before.exists && !sameReliableFileIdentity(before, parent)) throw new ExportError("UNSAFE_EXPORT_PATH", "The export base folder changed during validation");
+  const date = new Date();
+  const pad = value => String(value).padStart(2, "0");
+  const day = [date.getFullYear(), pad(date.getMonth() + 1), pad(date.getDate())].join("-");
+  const time = [date.getHours(), date.getMinutes(), date.getSeconds()].map(pad).join("-");
+  const stem = 'Codex-Export_' + day + '_' + time;
+  let name = stem;
+  while (true) {
+    const currentParent = await inspectSeparatedPath(base, { rejectAliases: true, requireDirectory: true, requireReliableIdentity: true });
+    if (!sameReliableFileIdentity(currentParent, parent)) throw new ExportError("UNSAFE_EXPORT_PATH", "The export base folder changed before use");
+    const candidate = path.join(parent.canonicalPath, name);
+    assertSeparatedFromSources({ canonicalPath: candidate }, sourceProtection);
+    if (sourceRoots.some(root => pathsOverlap(candidate, root))) throw new ExportError("OUTPUT_OVERLAPS_SOURCE", "The new export folder overlaps a session source");
+    throwIfExportAborted(abortSignal);
+    try {
+      // Non-recursive mkdir claims a new name atomically across exporter processes.
+      await fsp.mkdir(candidate);
+    } catch (error) {
+      if (error?.code !== "EEXIST") throw error;
+      name = stem + "-" + randomUUID();
+      continue;
+    }
+    const created = await inspectSeparatedPath(candidate, { rejectAliases: true, requireDirectory: true, requireReliableIdentity: true });
+    assertSeparatedFromSources(created, sourceProtection);
+    return created;
+  }
+}
+
 async function ensureSeparatedOutputDirectory(directoryPath, sourceProtection, options = {}) {
   const candidate = await inspectSeparatedPath(directoryPath, { allowMissing: true, rejectAliases: true });
   assertSeparatedFromSources(candidate, sourceProtection, options);
@@ -3663,7 +4089,17 @@ async function beginExportGeneration(outputRoot, sourceProtection, options = {})
     throw new ExportError("INCOMPLETE_EXPORT_EXISTS", `The output folder already contains ${INCOMPLETE_MARKER_NAME}. Use a new empty output folder, or manually inspect and remove the incomplete export.`);
   }
 
-  const previous = await inspectPreviousExportGeneration(root, sourceProtection);
+  let previous;
+  if (options.reservedOutput) {
+    const current = await inspectSeparatedPath(root, { rejectAliases: true, requireDirectory: true, requireReliableIdentity: true });
+    if (!sameReliableFileIdentity(current, options.reservedOutput)) throw new ExportError("UNSAFE_EXPORT_PATH", "The new export folder was replaced");
+    if ((await fsp.readdir(root)).some(name => name !== ".codex-export.lock")) {
+      throw new ExportError("EXPORT_DESTINATION_COLLISION", "The new export folder was populated before writing started");
+    }
+    previous = { describedPaths: new Map(), generatedAt: new Date().toISOString(), rawSessions: new Map() };
+  } else {
+    previous = await inspectPreviousExportGeneration(root, sourceProtection);
+  }
   const generation = {
     root,
     sourceProtection,
@@ -3983,14 +4419,14 @@ function validatedGenerationRelativePath(value, kind = "any") {
   if (typeof value !== "string" || !value || value.includes("\0") || path.win32.isAbsolute(value) || path.posix.isAbsolute(value)) {
     throw new ExportError("INVALID_PREVIOUS_MANIFEST", "The previous manifest contains an absolute or invalid export path");
   }
-  const portable = value.replaceAll("\\", "/");
+  const portable = toPosixPath(value);
   const segments = portable.split("/");
   if (segments.some((segment) => !segment || segment === "." || segment === ".." || segment.includes(":"))) {
     throw new ExportError("INVALID_PREVIOUS_MANIFEST", `The previous manifest contains a non-canonical export path: ${portable}`);
   }
   const normalized = segments.join("/");
   const validRoot = GENERATION_ROOT_FILES.includes(normalized);
-  const validRaw = normalized.startsWith("raw/") && normalized.toLowerCase().endsWith(".jsonl");
+  const validRaw = normalized.startsWith("raw/") && (normalized.toLowerCase().endsWith(".jsonl") || isCompressedRolloutPath(normalized));
   const validMarkdown = (normalized.startsWith("md/") || normalized.startsWith("markdown/")) && normalized.toLowerCase().endsWith(".md");
   const validDocx = normalized.startsWith("docx/") && normalized.toLowerCase().endsWith(".docx");
   const validPdf = normalized.startsWith("pdf/") && normalized.toLowerCase().endsWith(".pdf");
@@ -4011,7 +4447,7 @@ function isCanonicalAssetPath(value) {
 }
 
 function generationPathKey(value) {
-  const normalized = String(value).replaceAll("\\", "/");
+  const normalized = toPosixPath(value);
   return process.platform === "win32" ? normalized.toLowerCase() : normalized;
 }
 
@@ -4084,13 +4520,22 @@ async function sha256File(file, abortSignal = undefined) {
 
 function validatedSourceRelativePath(sourcePath, sourceRootPath) {
   const relative = path.relative(path.resolve(sourceRootPath), path.resolve(sourcePath));
-  if (!relative || relative.startsWith("..") || path.isAbsolute(relative)) throw new ExportError("INVALID_SOURCE_RELATIVE_PATH", `Source file is outside its declared ${path.basename(sourceRootPath)} root: ${path.basename(sourcePath)}`);
+  if (!relative || !isPathInside(sourcePath, sourceRootPath)) throw new ExportError("INVALID_SOURCE_RELATIVE_PATH", `Source file is outside its declared ${path.basename(sourceRootPath)} root: ${path.basename(sourcePath)}`);
   return toPosixPath(relative);
 }
 
 function normalizePathForCompare(value) {
   const resolved = path.resolve(value);
   return process.platform === "win32" ? resolved.toLowerCase() : resolved;
+}
+
+function historyProjectIdentity(cwd) {
+  // Exported histories can originate on another OS. Keep the two namespaces distinct.
+  for (const platform of (process.platform === "win32" ? ["win32", "posix"] : ["posix", "win32"])) {
+    const identity = recordedPathIdentity(cwd, platform);
+    if (identity) return platform + "\0" + identity;
+  }
+  return "";
 }
 
 function recordedPathIdentity(value, platform = process.platform) {
@@ -4121,7 +4566,7 @@ function isFullyQualifiedWindowsPath(value) {
 function trimNonRootTrailingSeparators(value, pathApi) {
   const root = pathApi.parse(value).root;
   let end = value.length;
-  while (end > root.length && (value[end - 1] === "/" || value[end - 1] === "\\")) end -= 1;
+  while (end > root.length && value[end - 1] === pathApi.sep) end -= 1;
   return value.slice(0, end);
 }
 
@@ -4140,11 +4585,15 @@ function isPathInside(candidate, root) {
   const normalizedCandidate = normalizePathForCompare(candidate);
   const normalizedRoot = normalizePathForCompare(root);
   const relative = path.relative(normalizedRoot, normalizedCandidate);
-  return relative === "" || (!!relative && !relative.startsWith("..") && !path.isAbsolute(relative));
+  return relative === "" || (relative !== ".." && !relative.startsWith(".." + path.sep) && !path.isAbsolute(relative));
 }
 function matchesProject(cwd, filter) {
   if (!filter) return true;
   if (!cwd) return false;
+  if (usesPosixProjectPath(cwd) && path.posix.isAbsolute(filter)) {
+    const relative = path.posix.relative(filter, cwd);
+    return relative !== ".." && !relative.startsWith("../");
+  }
   const cleanFilter = normalizeLoose(filter);
   const cleanCwd = normalizeLoose(cwd);
   const cwdLeaf = normalizeLoose(portableBasename(cwd));
@@ -4157,7 +4606,13 @@ function normalizeLoose(value) {
   return String(value || "").replace(/\\/g, "/").replace(/\/+$/g, "").toLowerCase();
 }
 
+function usesPosixProjectPath(value) {
+  return typeof value === "string" && path.posix.isAbsolute(value)
+    && (process.platform !== "win32" || !recordedPathIdentity(value, "win32"));
+}
+
 function portableBasename(value) {
+  if (usesPosixProjectPath(value)) return path.posix.basename(value);
   const normalized = String(value || "").replace(/\\/g, "/").replace(/\/+$/g, "");
   return path.posix.basename(normalized);
 }
@@ -4281,6 +4736,7 @@ async function writeSessionDocuments(meta, paths, profiler = null, profileSessio
   const additionalStoredContext = [];
   const readingProjection = assetSnapshot?.readingProjection;
   const readingSelection = assetSnapshot?.readingSelection;
+  let hasReadingContent = false;
   const renderedImageChecks = new Map();
   const readingMessageText = async (projectedMessage, recordNumber) => {
     const textParts = projectedMessage.parts.filter((part) => part.kind === "TEXT");
@@ -4305,8 +4761,8 @@ async function writeSessionDocuments(meta, paths, profiler = null, profileSessio
       const entry = assetStore.assetForDescriptor(descriptor);
       if (!entry?.renderable || !["png", "jpg"].includes(entry.extension)) continue;
       if (!renderedImageChecks.has(entry.sha256)) {
-        const asset = await resolveVerifiedAsset(assetStore, context.outputDir, { ...descriptor, origin: { recordOrdinal: recordNumber } });
-        renderedImageChecks.set(entry.sha256, Boolean(imageDimensions(asset.data, asset.extension)));
+        const asset = await resolveVerifiedAsset(assetStore, context.outputDir, { ...descriptor, origin: { recordOrdinal: recordNumber } }, { dimensionsOnly: true });
+        renderedImageChecks.set(entry.sha256, Boolean(asset.dimensions));
       }
       if (renderedImageChecks.get(entry.sha256)) accepted.add(part);
     }
@@ -4314,6 +4770,7 @@ async function writeSessionDocuments(meta, paths, profiler = null, profileSessio
   };
 
   const addDocumentMessage = async (role, label, text, attachments, timestamp, recordNumber) => {
+    hasReadingContent = true;
     if (!docxPath && !pdfPath) return;
     throwIfExportAborted(context.abortSignal);
     await new Promise((resolve) => setImmediate(resolve));
@@ -4333,18 +4790,18 @@ async function writeSessionDocuments(meta, paths, profiler = null, profileSessio
 
   const processRecords = async (out) => {
     if (out) {
-      writeLine(out, `# ${meta.displayTitle || meta.title || "Codex Project Chat Export"}`);
+      writeLine(out, `# ${markdownMetadata(meta.displayTitle || meta.title || "Codex Project Chat Export")}`);
       writeLine(out, "");
-      writeLine(out, `- Project: ${meta.cwd || ""}`);
-      writeLine(out, `- Storage: ${meta.storage || "active"}`);
-      writeLine(out, `- Session ID: ${meta.id || ""}`);
+      writeLine(out, `- Project: ${markdownMetadata(meta.cwd || "")}`);
+      writeLine(out, `- Storage: ${markdownMetadata(meta.storage || "active")}`);
+      writeLine(out, `- Session ID: ${markdownMetadata(meta.id || "")}`);
       writeLine(out, `- Started: ${formatDerivedTimestamp(meta.timestamp)}`);
       writeLine(out, `- Updated: ${formatDerivedTimestamp(stats.updatedAt)}`);
-      if (modelSummary.value) writeLine(out, `- ${modelSummary.label}: ${modelSummary.value}`);
-      if (rawRel) writeLine(out, `- Raw JSONL: ${rawRel.replace(/\\/g, "/")}`);
+      if (modelSummary.value) writeLine(out, `- ${modelSummary.label}: ${markdownMetadata(modelSummary.value)}`);
+      if (rawRel) writeLine(out, `- Raw JSONL: ${markdownMetadata(toPosixPath(rawRel))}`);
       writeLine(out, "");
-      writeLine(out, "> Markdown is a classified, derived reading view. The raw JSONL file is the canonical lossless session snapshot.");
-      if (redactMarkdown) writeLine(out, "> Known token-shaped secrets are masked when detected in this reading view; the raw snapshot remains unchanged.");
+      writeLine(out, rawRel ? "> Markdown is a classified, derived reading view. The raw JSONL file is the canonical lossless session snapshot." : "> Markdown is a classified, derived reading view.");
+      if (redactMarkdown) writeLine(out, rawRel ? "> Known token-shaped secrets are masked when detected in this reading view; the raw snapshot remains unchanged." : "> Known token-shaped secrets are masked when detected in this reading view.");
       writeLine(out, "");
     }
 
@@ -4436,7 +4893,7 @@ async function writeSessionDocuments(meta, paths, profiler = null, profileSessio
           const label = `Tool ${projected.toolType}${projected.toolName ? ` – ${projected.toolName}` : ""}`;
           const fence = markdownFence(renderedToolText);
           if (out) {
-            writeLine(out, `## ${label}${formatDerivedTimestampSuffix(projected.timestamp)}`);
+            writeLine(out, `## ${markdownMetadata(label)}${formatDerivedTimestampSuffix(projected.timestamp)}`);
             writeLine(out, "");
             writeLine(out, `${fence}text`);
             writeLine(out, renderedToolText);
@@ -4469,6 +4926,9 @@ async function writeSessionDocuments(meta, paths, profiler = null, profileSessio
         );
       }
     }
+
+    stats.readingView = readingProjection.summarizeReadingView(hasReadingContent, assetSnapshot.coverage);
+    if (out && stats.readingView.notice) writeLine(out, stats.readingView.notice);
   };
 
   if (markdownPath) {
@@ -4510,7 +4970,8 @@ async function writeSessionDocuments(meta, paths, profiler = null, profileSessio
       ...meta,
       latestTimestamp: stats.updatedAt,
       models: stats.models,
-      rawReference: rawRel ? rawRel.replaceAll("\\", "/") : "",
+      readingNotice: stats.readingView.notice,
+      rawReference: rawRel ? toPosixPath(rawRel) : "",
       abortSignal: context.abortSignal,
     });
     const resolveAsset = context.docxOptions.resolveAsset || ((attachment) => resolveVerifiedAsset(assetStore, context.outputDir, attachment));
@@ -4530,7 +4991,8 @@ async function writeSessionDocuments(meta, paths, profiler = null, profileSessio
       ...meta,
       latestTimestamp: stats.updatedAt,
       models: stats.models,
-      rawReference: rawRel ? rawRel.replaceAll("\\", "/") : "",
+      readingNotice: stats.readingView.notice,
+      rawReference: rawRel ? toPosixPath(rawRel) : "",
       abortSignal: context.abortSignal,
     });
     const resolveAsset = context.pdfOptions.resolveAsset || ((attachment) => resolveVerifiedPdfAsset(assetStore, context.outputDir, attachment));
@@ -4595,7 +5057,7 @@ function redactSecrets(text) {
   return result;
 }
 
-async function writeIndexFiles(dir, rows, profiler = null, context, sourceProtection, generation, assetSummary, assetStore) {
+async function writeIndexFiles(dir, rows, profiler = null, context, sourceProtection, generation, assetSummary, assetStore, guardianViews) {
   const { diagnosticReporter, exportFormats, exportProfile, copyRaw, codexHome, sessionsDir, includeArchived, archivedSessionsDir, sessionIndexPath, pathStyle, includeTools } = context;
   const generatedAt = generation?.generatedAt || new Date().toISOString();
   throwIfExportAborted(context.abortSignal);
@@ -4610,13 +5072,13 @@ async function writeIndexFiles(dir, rows, profiler = null, context, sourceProtec
     const md = ["# Codex Project Chat Export Index", "", `Generated: ${generatedAt}`, ""];
     if (includeDocxColumn) {
       md.push(includeRawColumn ? "| Project | Title | Storage | Started | Markdown | DOCX | Raw |" : "| Project | Title | Storage | Started | Markdown | DOCX |", includeRawColumn ? "| --- | --- | --- | --- | --- | --- | --- |" : "| --- | --- | --- | --- | --- | --- |");
-      for (const row of indexRows) md.push(includeRawColumn ? `| ${mdCell(row.project_name || row.project)} | ${mdCell(row.title || row.session_id)} | ${mdCell(row.storage)} | ${mdCell(formatDerivedTimestamp(row.started_at))} | ${mdLink(row.markdown_file)} | ${mdLink(row.docx_file)} | ${row.raw_export_file ? mdLink(row.raw_export_file) : ""} |` : `| ${mdCell(row.project_name || row.project)} | ${mdCell(row.title || row.session_id)} | ${mdCell(row.storage)} | ${mdCell(formatDerivedTimestamp(row.started_at))} | ${mdLink(row.markdown_file)} | ${mdLink(row.docx_file)} |`);
+      for (const row of indexRows) md.push(includeRawColumn ? `| ${mdCell(row.project_name || row.project)} | ${mdCell(row.title || row.session_id)} | ${mdCell(row.storage)} | ${formatDerivedTimestamp(row.started_at)} | ${mdLink(row.markdown_file)} | ${mdLink(row.docx_file)} | ${row.raw_export_file ? mdLink(row.raw_export_file) : ""} |` : `| ${mdCell(row.project_name || row.project)} | ${mdCell(row.title || row.session_id)} | ${mdCell(row.storage)} | ${formatDerivedTimestamp(row.started_at)} | ${mdLink(row.markdown_file)} | ${mdLink(row.docx_file)} |`);
     } else if (includePdfColumn) {
       md.push(includeRawColumn ? "| Project | Title | Storage | Started | Markdown | PDF | Raw |" : "| Project | Title | Storage | Started | Markdown | PDF |", includeRawColumn ? "| --- | --- | --- | --- | --- | --- | --- |" : "| --- | --- | --- | --- | --- | --- |");
-      for (const row of indexRows) md.push(includeRawColumn ? `| ${mdCell(row.project_name || row.project)} | ${mdCell(row.title || row.session_id)} | ${mdCell(row.storage)} | ${mdCell(formatDerivedTimestamp(row.started_at))} | ${mdLink(row.markdown_file)} | ${mdLink(row.pdf_file)} | ${row.raw_export_file ? mdLink(row.raw_export_file) : ""} |` : `| ${mdCell(row.project_name || row.project)} | ${mdCell(row.title || row.session_id)} | ${mdCell(row.storage)} | ${mdCell(formatDerivedTimestamp(row.started_at))} | ${mdLink(row.markdown_file)} | ${mdLink(row.pdf_file)} |`);
+      for (const row of indexRows) md.push(includeRawColumn ? `| ${mdCell(row.project_name || row.project)} | ${mdCell(row.title || row.session_id)} | ${mdCell(row.storage)} | ${formatDerivedTimestamp(row.started_at)} | ${mdLink(row.markdown_file)} | ${mdLink(row.pdf_file)} | ${row.raw_export_file ? mdLink(row.raw_export_file) : ""} |` : `| ${mdCell(row.project_name || row.project)} | ${mdCell(row.title || row.session_id)} | ${mdCell(row.storage)} | ${formatDerivedTimestamp(row.started_at)} | ${mdLink(row.markdown_file)} | ${mdLink(row.pdf_file)} |`);
     } else {
       md.push(includeRawColumn ? "| Project | Title | Storage | Started | Markdown | Raw |" : "| Project | Title | Storage | Started | Markdown |", includeRawColumn ? "| --- | --- | --- | --- | --- | --- |" : "| --- | --- | --- | --- | --- |");
-      for (const row of indexRows) md.push(includeRawColumn ? `| ${mdCell(row.project_name || row.project)} | ${mdCell(row.title || row.session_id)} | ${mdCell(row.storage)} | ${mdCell(formatDerivedTimestamp(row.started_at))} | ${mdLink(row.markdown_file)} | ${row.raw_export_file ? mdLink(row.raw_export_file) : ""} |` : `| ${mdCell(row.project_name || row.project)} | ${mdCell(row.title || row.session_id)} | ${mdCell(row.storage)} | ${mdCell(formatDerivedTimestamp(row.started_at))} | ${mdLink(row.markdown_file)} |`);
+      for (const row of indexRows) md.push(includeRawColumn ? `| ${mdCell(row.project_name || row.project)} | ${mdCell(row.title || row.session_id)} | ${mdCell(row.storage)} | ${formatDerivedTimestamp(row.started_at)} | ${mdLink(row.markdown_file)} | ${row.raw_export_file ? mdLink(row.raw_export_file) : ""} |` : `| ${mdCell(row.project_name || row.project)} | ${mdCell(row.title || row.session_id)} | ${mdCell(row.storage)} | ${formatDerivedTimestamp(row.started_at)} | ${mdLink(row.markdown_file)} |`);
     }
     md.push("");
     const markdownIndex = `${md.join("\n")}\n`;
@@ -4624,7 +5086,7 @@ async function writeIndexFiles(dir, rows, profiler = null, context, sourceProtec
     indexBytes += Buffer.byteLength(markdownIndex);
   }
   if (exportFormats.html) {
-    const htmlIndex = renderHtmlIndex(indexRows, generatedAt, { assetStore, reducedMetadata: exportProfile === EXPORT_PROFILE.SOURCE_SNAPSHOTS && !exportFormats.docx && !exportFormats.pdf });
+    const htmlIndex = renderHtmlIndex(indexRows, generatedAt, { assetStore, guardianViews, reducedMetadata: exportProfile === EXPORT_PROFILE.SOURCE_SNAPSHOTS && !exportFormats.docx && !exportFormats.pdf });
     await writeSeparatedOutputFile(path.join(dir, "index.html"), sourceProtection, (handle) => handle.writeFile(htmlIndex, "utf8"), generation);
     indexBytes += Buffer.byteLength(htmlIndex);
   }
@@ -5037,7 +5499,7 @@ async function verifyPublishedHistoryClosure(dir, rows, abortSignal) {
         throw new ExportError("EXPORT_VERIFICATION_FAILED", "A paginated history closure does not reference a selected Raw snapshot");
       }
       const signature = `${segment.prefix_size_bytes}\0${segment.prefix_sha256}`;
-      const key = generationPathKey(relativePath);
+      const key = JSON.stringify([generationPathKey(relativePath), segment.end_byte_offset]);
       const previous = verified.get(key);
       if (previous) {
         if (previous !== signature) throw new ExportError("EXPORT_VERIFICATION_FAILED", "A published history snapshot has conflicting prefix claims");
@@ -5045,12 +5507,12 @@ async function verifyPublishedHistoryClosure(dir, rows, abortSignal) {
       }
       const file = generationAbsolutePath(dir, relativePath);
       const stat = await fsp.stat(file).catch(() => null);
-      if (!stat?.isFile() || stat.size < segment.prefix_size_bytes || (segment.snapshot_kind === "DERIVED_EXACT_PREFIX" && stat.size !== segment.prefix_size_bytes)) {
+      if (!stat?.isFile() || (segment.snapshot_kind === "DERIVED_EXACT_PREFIX" && stat.size !== segment.prefix_size_bytes)) {
         throw new ExportError("EXPORT_VERIFICATION_FAILED", "A published history snapshot has an invalid size");
       }
       const hash = createHash("sha256");
       let bytes = 0;
-      const stream = fs.createReadStream(file, { start: 0, end: segment.prefix_size_bytes - 1, signal: abortSignal });
+      const stream = createRolloutPrefixStream(file, segment.prefix_size_bytes, { signal: abortSignal });
       try {
         for await (const chunk of stream) {
           throwIfExportAborted(abortSignal);
@@ -5101,6 +5563,9 @@ async function verifyExport(dir, rows, profiler = null, context, options = {}) {
       if (row.raw_copy_status !== RAW_COPY_STATUS.VERIFIED_AT_EXPORT || !isCanonicalIsoTimestamp(row.raw_verified_at) || row.snapshot_status !== "STABLE" || !row.raw_sha256) throw new ExportError("EXPORT_VERIFICATION_FAILED", `Raw snapshot verification metadata is incomplete: ${row.raw_export_file}`);
       const rawPath = path.join(dir, row.raw_export_file);
       const rawStat = await fsp.stat(rawPath);
+      if (options.includeManifest && isCompressedRolloutPath(rawPath) && await sha256File(rawPath, context.abortSignal) !== row.raw_sha256) {
+        throw new ExportError("EXPORT_VERIFICATION_FAILED", "Published compressed Raw bytes differ from the verified source");
+      }
       if (rawStat.size !== row.raw_size_bytes) throw new ExportError("EXPORT_VERIFICATION_FAILED", `Raw snapshot size mismatch: ${row.raw_export_file}`);
       if (!row.source_root || !row.source_relative_path || path.isAbsolute(row.source_relative_path) || row.source_relative_path.split("/").includes("..")) throw new ExportError("EXPORT_VERIFICATION_FAILED", `Portable restore metadata is invalid: ${row.raw_export_file}`);
       if (!row.source_original_filename || path.basename(row.source_relative_path) !== row.source_original_filename) throw new ExportError("EXPORT_VERIFICATION_FAILED", `Original source filename metadata is invalid: ${row.raw_export_file}`);
@@ -5131,6 +5596,7 @@ Usage:
 
 Options:
   --project <name-or-path>    Legacy fuzzy name/path search. It is not moved-project recovery.
+  --history-project <cwd>     Permit referenced history from this additional recorded project (repeatable).
   --recorded-project <cwd>    Match one absolute recorded cwd by exact lexical path identity.
   --all                       Export all detected local Codex sessions.
   --list                      List recorded path identities, stored variants, counts, bytes and date range.
@@ -5296,27 +5762,52 @@ function formatDerivedTimestampSuffix(value) {
   const timestamp = formatDerivedTimestamp(value);
   return timestamp ? ` – ${timestamp}` : "";
 }
-function mdCell(value) {
-  return String(value ?? "")
-    .replaceAll("\\", "\\\\")
-    .replaceAll("|", "\\|")
-    .replaceAll("\r\n", " ")
-    .replaceAll("\r", " ")
-    .replaceAll("\n", " ");
+function mdCell(value, linkLabel = false, heading = false) {
+  const text = String(value ?? "").replaceAll("\r\n", " ").replaceAll("\r", " ").replaceAll("\n", " ");
+  // Encode Markdown delimiters and GFM autolink punctuation as literal text.
+  const delimiters = "&<>[]()!*/_~\\|`@:";
+  const chars = Array.from(text);
+  return chars.map((ch, index) => {
+    const domainDot = !linkLabel && ch === "." && Boolean(chars[index + 1]?.trim());
+    return delimiters.includes(ch) || domainDot || (heading && ch === "#") ? "&#" + ch.codePointAt(0) + ";" : ch;
+  }).join("");
 }
-function mdLink(relPath) { const link = toPosixPath(relPath); return `[${mdCell(path.posix.basename(link))}](${encodeURI(link)})`; }
-function toPosixPath(value) { return String(value || "").replace(/\\/g, "/"); }
+function markdownMetadata(value) {
+  return mdCell(value, false, true);
+}
+function indexUrl(relPath) {
+  return toPosixPath(relPath).split("/").map(segment => encodeURIComponent(segment).replaceAll("(", "%28").replaceAll(")", "%29")).join("/");
+}
+function mdLink(relPath) { const link = toPosixPath(relPath); return "[" + mdCell(path.posix.basename(link), true) + "](" + indexUrl(link) + ")"; }
+function toPosixPath(value) { return String(value || "").split(path.sep).join("/"); }
 function htmlEscape(value) { return String(value ?? "").replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;").replace(/"/g, "&quot;"); }
-function htmlLink(relPath, label) { const link = toPosixPath(relPath); return link ? `<a href="${htmlEscape(encodeURI(link))}">${htmlEscape(label || path.posix.basename(link))}</a>` : ""; }
+function htmlLink(relPath, label) { const link = toPosixPath(relPath); return link ? `<a href="${htmlEscape(indexUrl(link))}">${htmlEscape(label || path.posix.basename(link))}</a>` : ""; }
 function renderHtmlAssetReferences(references) {
   if (!references.length) return "";
-  const render = (items, offset = 0) => `<div class="assets">${items.map((reference, index) => {
-    const target = htmlEscape(encodeURI(toPosixPath(reference.path)));
-    const label = `Attachment ${offset + index + 1}`;
-    return reference.renderable
-      ? `<a href="${target}"><img src="${target}" alt="${label}" loading="lazy"></a>`
-      : `<a href="${target}">${label} (file)</a>`;
-  }).join("")}</div>`;
+  let previewsRemaining = 2;
+  function render(items, offset = 0) {
+    const visible = [];
+    const moreImages = [];
+    for (const [index, reference] of items.entries()) {
+      const target = htmlEscape(encodeURI(toPosixPath(reference.path)));
+      const label = `Attachment ${offset + index + 1}`;
+      if (!reference.renderable) {
+        visible.push(`<a href="${target}">${label} (file)</a>`);
+        continue;
+      }
+      const image = `<a href="${target}"><img src="${target}" alt="${label}" loading="lazy"></a>`;
+      if (previewsRemaining > 0) {
+        visible.push(image);
+        previewsRemaining--;
+      } else {
+        moreImages.push(image);
+      }
+    }
+    const previews = visible.length ? `<div class="assets">${visible.join("")}</div>` : "";
+    if (!moreImages.length) return previews;
+    const count = moreImages.length;
+    return `${previews}<details class="more-images"><summary>+${count} more ${count === 1 ? "image" : "images"}</summary><div class="assets">${moreImages.join("")}</div></details>`;
+  }
   const ordinary = references.filter(reference => reference.reading_disposition !== "ADDITIONAL_STORED_CONTEXT");
   const additional = references.filter(reference => reference.reading_disposition === "ADDITIONAL_STORED_CONTEXT");
   return `${ordinary.length ? render(ordinary) : ""}${additional.length ? `<details class="additional-context"><summary>Additional stored context</summary>${render(additional, ordinary.length)}</details>` : ""}`;
@@ -5328,77 +5819,227 @@ function renderHtmlIndex(rows, generatedAt, options = {}) {
   const includeMarkdownColumn = rows.some((row) => Boolean(row.markdown_file));
   const includeDocxColumn = rows.some((row) => Boolean(row.docx_file));
   const includePdfColumn = rows.some((row) => Boolean(row.pdf_file));
-  const bodyRows = rows.map((row) => {
+  const guardianSectionLabel = "Guardian reviews without readable content";
+  const mainRows = [];
+  const guardianRows = [];
+  for (const row of rows) {
+    const view = options.guardianViews.get(row);
+    if (view?.hasContent === false) guardianRows.push(row);
+    else mainRows.push(row);
+  }
+  function renderRow(row, groupLabel) {
     const startedAt = formatDerivedTimestamp(row.started_at);
     const updatedAt = formatDerivedTimestamp(row.updated_at);
     const modelSummary = formatModelHistory(row.model_history);
-    const searchable = reducedMetadata
-      ? [row.project_name || row.project, row.storage, startedAt, row.session_id].join(" ").toLowerCase()
-      : [row.project_name || row.project, row.title || row.session_id, row.storage, startedAt, updatedAt, modelSummary.value].join(" ").toLowerCase();
-    const rawCell = includeRawColumn ? `<td>${row.raw_export_file ? htmlLink(row.raw_export_file, path.posix.basename(toPosixPath(row.raw_export_file))) : ""}</td>` : "";
-    const markdownCell = includeMarkdownColumn ? `<td>${row.markdown_file ? htmlLink(row.markdown_file, path.posix.basename(toPosixPath(row.markdown_file))) : ""}</td>` : "";
-    const docxCell = includeDocxColumn ? `<td>${row.docx_file ? htmlLink(row.docx_file, path.posix.basename(toPosixPath(row.docx_file))) : ""}</td>` : "";
-    const pdfCell = includePdfColumn ? `<td>${row.pdf_file ? htmlLink(row.pdf_file, path.posix.basename(toPosixPath(row.pdf_file))) : ""}</td>` : "";
+    const fields = reducedMetadata
+      ? [row.project_name || row.project, row.storage, startedAt, row.session_id]
+      : [row.project_name || row.project, row.title || row.session_id, row.storage, startedAt, updatedAt, modelSummary.value];
+    if (options.guardianViews.has(row)) fields.push("Internal Guardian reviews");
+    if (groupLabel) fields.push(groupLabel);
+    const searchable = fields.join(" ").toLowerCase();
+    const projectCell = `<td><span class="project-name">${htmlEscape(row.project_name || row.project)}</span></td>`;
+    const storageCell = `<td><span class="storage-badge${!row.storage || row.storage === "active" ? " is-active" : ""}">${htmlEscape(row.storage || "active")}</span></td>`;
+    const rawCell = includeRawColumn ? `<td class="file-link format-raw">${row.raw_export_file ? htmlLink(row.raw_export_file, path.posix.basename(toPosixPath(row.raw_export_file))) : ""}</td>` : "";
+    const markdownCell = includeMarkdownColumn ? `<td class="file-link format-markdown">${row.markdown_file ? htmlLink(row.markdown_file, path.posix.basename(toPosixPath(row.markdown_file))) : ""}</td>` : "";
+    const docxCell = includeDocxColumn ? `<td class="file-link format-word">${row.docx_file ? htmlLink(row.docx_file, path.posix.basename(toPosixPath(row.docx_file))) : ""}</td>` : "";
+    const pdfCell = includePdfColumn ? `<td class="file-link format-pdf">${row.pdf_file ? htmlLink(row.pdf_file, path.posix.basename(toPosixPath(row.pdf_file))) : ""}</td>` : "";
     const assetsCell = `<td>${renderHtmlAssetReferences(assetStore?.readingReferencesForSession(row.session_id) || [])}</td>`;
-    if (reducedMetadata) return `      <tr data-search="${htmlEscape(searchable)}"><td>${htmlEscape(row.project_name || row.project)}</td><td>${htmlEscape(row.storage || "active")}</td><td>${htmlEscape(startedAt)}</td><td>${htmlEscape(row.session_id)}</td>${assetsCell}${docxCell}${pdfCell}${rawCell}</tr>`;
-    return `      <tr data-search="${htmlEscape(searchable)}"><td>${htmlEscape(row.project_name || row.project)}</td><td>${htmlEscape(row.title || row.session_id)}</td><td>${htmlEscape(row.storage || "active")}</td><td>${htmlEscape(startedAt)}</td><td>${htmlEscape(modelSummary.value)}</td>${assetsCell}${markdownCell}${docxCell}${pdfCell}${rawCell}</tr>`;
-  }).join("\n");
+    if (reducedMetadata) return `      <tr data-search="${htmlEscape(searchable)}">${projectCell}${storageCell}<td class="session-date">${htmlEscape(startedAt)}</td><td>${htmlEscape(row.session_id)}</td>${assetsCell}${docxCell}${pdfCell}${rawCell}</tr>`;
+    return `      <tr data-search="${htmlEscape(searchable)}">${projectCell}<td class="session-title">${htmlEscape(row.title || row.session_id)}</td>${storageCell}<td class="session-date">${htmlEscape(startedAt)}</td><td class="session-model">${htmlEscape(modelSummary.value)}</td>${assetsCell}${markdownCell}${docxCell}${pdfCell}${rawCell}</tr>`;
+  }
   const filterPlaceholder = reducedMetadata ? "Project, storage, date or session ID" : "Project, title, date, model, active or archived";
   const profileNote = reducedMetadata ? "\n  <p class=\"meta\">Source snapshots intentionally use a reduced index and do not inspect complete readable metadata.</p>" : "";
+  const formatBadges = [
+    includeMarkdownColumn && ["markdown", "Markdown"],
+    includeDocxColumn && ["word", "Word"],
+    includePdfColumn && ["pdf", "PDF"],
+    includeRawColumn && ["raw", "Raw"],
+  ].filter(Boolean).map(([format, label]) => `<span class="format-badge format-${format}">${label}</span>`).join("");
   const header = reducedMetadata
     ? `<th>Project</th><th>Storage</th><th>Started</th><th>Session ID</th><th>Assets</th>${includeDocxColumn ? "<th>DOCX</th>" : ""}${includePdfColumn ? "<th>PDF</th>" : ""}${includeRawColumn ? "<th>Raw</th>" : ""}`
     : `<th>Project</th><th>Title</th><th>Storage</th><th>Started</th><th>Model</th><th>Assets</th>${includeMarkdownColumn ? "<th>Markdown</th>" : ""}${includeDocxColumn ? "<th>DOCX</th>" : ""}${includePdfColumn ? "<th>PDF</th>" : ""}${includeRawColumn ? "<th>Raw</th>" : ""}`;
+  function renderTable(group, groupLabel = "") {
+    const columns = `<col class="col-project">${reducedMetadata ? "" : '<col class="col-title">'}<col class="col-storage"><col class="col-date">${reducedMetadata ? '<col class="col-session-id">' : '<col class="col-model">'}<col class="col-assets">${!reducedMetadata && includeMarkdownColumn ? '<col class="col-file">' : ""}${includeDocxColumn ? '<col class="col-file">' : ""}${includePdfColumn ? '<col class="col-file">' : ""}${includeRawColumn ? '<col class="col-file">' : ""}`;
+    return `<div class="table-scroll" role="region" aria-label="${htmlEscape(groupLabel || "Main session list")}" tabindex="0"><table>
+    <colgroup>${columns}</colgroup>
+    <thead><tr>${header}</tr></thead>
+    <tbody>
+${group.map(row => renderRow(row, groupLabel)).join("\n")}
+    </tbody>
+  </table></div>`;
+  }
   return `<!doctype html>
 <html lang="en">
 <head>
   <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>Codex Project Chat Export Index</title>
   <style>
-    body { font-family: system-ui, -apple-system, Segoe UI, sans-serif; margin: 2rem; color: #1f2937; background: #ffffff; }
-    h1 { margin-bottom: 0.25rem; }
-    .meta { color: #4b5563; margin-top: 0; }
-    .toolbar { display: flex; gap: 0.75rem; align-items: center; margin-top: 1.5rem; flex-wrap: wrap; }
-    label { font-weight: 650; }
-    input { width: min(32rem, 80vw); max-width: 100%; padding: 0.55rem 0.65rem; border: 1px solid #cbd5e1; border-radius: 0.35rem; font: inherit; }
-    .count { color: #4b5563; }
-    table { border-collapse: collapse; width: 100%; margin-top: 1.5rem; }
-    th, td { border-bottom: 1px solid #e5e7eb; padding: 0.55rem 0.65rem; text-align: left; vertical-align: top; }
-    th { background: #f9fafb; font-weight: 650; }
-    a { color: #075985; }
-    .assets { display: flex; flex-wrap: wrap; gap: 0.4rem; align-items: flex-start; }
-    .assets img { display: block; max-width: 8rem; max-height: 6rem; object-fit: contain; border: 1px solid #e5e7eb; border-radius: 0.25rem; }
-    .additional-context { margin-top: 0.6rem; }
-    .additional-context summary { cursor: pointer; font-weight: 650; }
+    * { box-sizing: border-box; }
+    :root { color-scheme: light; --ink: #202725; --muted: #726e65; --line: #e4ddd2; --accent: #8a590a; }
+    body { font-family: system-ui, -apple-system, Segoe UI, sans-serif; margin: 0; padding: clamp(1.25rem, 3vw, 3rem); color: var(--ink); background: radial-gradient(ellipse at 2% 0%, #fff8df, transparent 35rem), linear-gradient(180deg, #f5f0ea, #fbfaf8 28rem); line-height: 1.5; }
+    main { max-width: 1440px; margin: 0 auto; }
+    .page-header { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 1.5rem; margin-bottom: 1.5rem; }
+    .heading-group { display: flex; flex: 1 1 46rem; align-items: flex-start; gap: 1rem; min-width: 0; }
+    .heading-copy { flex: 1; min-width: 0; }
+    .brand-mark { display: grid; place-items: center; flex: 0 0 3.25rem; height: 3.25rem; border: 1px solid #ecd8a8; border-radius: 1rem; color: #b87900; background: linear-gradient(145deg, #fff, #fff9e8); box-shadow: 0 4px 14px #bd8b2114; }
+    .brand-mark svg { width: 1.65rem; height: 1.65rem; }
+    .eyebrow { margin: 0 0 0.4rem; color: var(--accent); font-size: 0.7rem; font-weight: 750; letter-spacing: 0.13em; text-transform: uppercase; }
+    h1 { margin: 0 0 0.55rem; font-size: clamp(0.85rem, 3vw, 2.1rem); line-height: 1.17; letter-spacing: -0.035em; font-weight: 700; white-space: nowrap; }
+    @supports (font-size: 1cqi) {
+      .heading-copy { container-type: inline-size; }
+      h1 { font-size: min(2.1rem, 5cqi); }
+    }
+    .meta { color: var(--muted); margin: 0; font-size: 0.8rem; overflow-wrap: anywhere; }
+    .meta + .meta { margin-top: 0.4rem; }
+    .format-list { flex: 0 0 auto; max-width: 100%; text-align: right; }
+    .format-label { display: block; color: var(--muted); font-size: 0.7rem; margin-bottom: 0.5rem; }
+    .format-badges { display: flex; gap: 0.35rem; flex-wrap: wrap; }
+    .format-badge { border: 1px solid var(--format-border); border-radius: 0.4rem; padding: 0.25rem 0.55rem; background: var(--format-bg); color: var(--format-ink); font-size: 0.7rem; font-weight: 700; }
+    .format-markdown { --format-ink: #8c5700; --format-bg: #fff6d8; --format-border: #efd17f; }
+    .format-word { --format-ink: #006d8f; --format-bg: #e7faff; --format-border: #9fdce9; }
+    .format-pdf { --format-ink: #b43d43; --format-bg: #fff0ef; --format-border: #efbdba; }
+    .format-raw { --format-ink: #147252; --format-bg: #e8fbf2; --format-border: #a8dfc7; }
+    .overview { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); margin: 0 0 1.35rem; border: 1px solid var(--line); border-radius: 0.9rem; background: #ffffffc9; }
+    .overview > div { display: flex; flex-direction: column; padding: 1rem 1.4rem; }
+    .overview > div + div { border-left: 1px solid var(--line); }
+    .overview dt { color: var(--muted); font-size: 0.78rem; }
+    .overview dd { order: -1; margin: 0 0 0.1rem; font-size: 1.7rem; line-height: 1.2; font-weight: 750; letter-spacing: -0.035em; font-variant-numeric: tabular-nums; }
+    .overview > div:first-child dd { color: var(--accent); }
+    .toolbar { position: sticky; top: 0.75rem; z-index: 2; display: flex; gap: 1rem 1.5rem; align-items: center; justify-content: space-between; margin-bottom: 1.4rem; padding: 1rem 1.15rem; border: 1px solid var(--line); border-radius: 0.9rem; background: #fff; box-shadow: 0 5px 20px #62553b09; }
+    .search-field { flex: 1 1 28rem; max-width: 35rem; min-width: 0; }
+    label { display: block; margin-bottom: 0.4rem; font-size: 0.77rem; font-weight: 700; }
+    .input-shell { display: flex; align-items: center; gap: 0.6rem; padding-left: 0.8rem; border: 1px solid #d4c8b2; border-radius: 0.5rem; background: #fffdf8; }
+    .input-shell svg { flex: 0 0 1rem; width: 1rem; height: 1rem; color: #938269; }
+    .input-shell:focus-within { border-color: #b7831c; box-shadow: 0 0 0 3px #d9aa351f; }
+    input { display: block; width: 100%; min-width: 0; padding: 0.65rem 0.75rem 0.65rem 0; border: 0; border-radius: 0.5rem; font: inherit; font-size: 0.85rem; background: transparent; color: var(--ink); }
+    input::placeholder { color: #7b776f; }
+    :focus-visible { outline: 2px solid #9a6a0a; outline-offset: 3px; }
+    .count { flex: 1 1 20rem; max-width: 35rem; color: var(--muted); font-size: 0.78rem; text-align: right; }
+    .section-heading { display: flex; align-items: baseline; justify-content: space-between; gap: 1rem; margin: 0 0 0.65rem; }
+    h2 { margin: 0; font-size: 0.9rem; font-weight: 700; }
+    .section-heading p { margin: 0; color: var(--muted); font-size: 0.75rem; }
+    .table-scroll { max-width: 100%; overflow-x: auto; border: 1px solid var(--line); border-radius: 0.85rem; background: #fff; box-shadow: 0 4px 18px #62553b05; }
+    table { border-collapse: collapse; table-layout: fixed; width: 100%; min-width: 78rem; }
+    .col-project { width: 8.5rem; }
+    .col-storage { width: 5.75rem; }
+    .col-date { width: 11.5rem; }
+    .col-model { width: 8rem; }
+    .col-assets { width: 9rem; }
+    .col-file { width: 6.5rem; }
+    th, td { border-bottom: 1px solid #eee9df; padding: 0.85rem 0.65rem; text-align: left; vertical-align: top; overflow-wrap: anywhere; }
+    th { background: #f8f5ef; color: #706653; font-weight: 700; font-size: 0.67rem; letter-spacing: 0.045em; text-transform: uppercase; }
+    td { font-size: 0.85rem; }
+    tbody tr:nth-child(even) { background: #fdfcf9; }
+    tbody tr:hover { background: #fffaf0; }
+    tbody tr:last-child td { border-bottom: 0; }
+    .session-title { font-weight: 600; color: var(--ink); }
+    .project-name { color: #72695c; font-size: 0.76rem; }
+    .storage-badge { display: inline-block; padding: 0.25rem 0.5rem; border: 1px solid #ded9d1; border-radius: 0.35rem; background: #f6f4f0; color: #6f6b62; font-size: 0.7rem; white-space: nowrap; overflow-wrap: normal; }
+    .storage-badge.is-active { color: #2b7154; background: #edf9f2; border-color: #cde8d9; }
+    .session-date, .session-model { color: var(--muted); font-size: 0.76rem; }
+    .session-date { font-variant-numeric: tabular-nums; }
+    .file-link { font-size: 0.75rem; }
+    .file-link a { display: inline-block; max-width: 100%; padding: 0.25rem 0.4rem; border: 1px solid var(--format-border); border-radius: 0.35rem; color: var(--format-ink); background: var(--format-bg); text-decoration: none; line-height: 1.4; }
+    .file-link a:hover { color: var(--format-ink); background: var(--format-bg); border-color: var(--format-border); filter: brightness(0.97); }
+    a { color: #006f8e; text-underline-offset: 0.2em; }
+    a:hover { color: #005870; }
+    .assets { display: flex; flex-wrap: wrap; gap: 0.35rem; align-items: flex-start; }
+    .assets img { display: block; max-width: 3.5rem; max-height: 3.5rem; object-fit: contain; border: 1px solid var(--line); border-radius: 0.4rem; box-shadow: 0 2px 6px #62553b0a; }
+    #guardian-reviews { margin-top: 1.5rem; }
+    #guardian-reviews > summary { cursor: pointer; font-weight: 650; font-size: 0.85rem; padding: 1rem 1.1rem; border: 1px solid var(--line); border-radius: 0.75rem; background: #f4f1eb; color: #72644f; }
+    #guardian-reviews > summary::marker { color: #a38a60; }
+    .summary-count { display: inline-block; margin-left: 0.45rem; padding: 0.1rem 0.45rem; border: 1px solid #e1d8c8; border-radius: 0.35rem; background: #fff; font-size: 0.73rem; font-variant-numeric: tabular-nums; }
+    #guardian-reviews[open] > summary { margin-bottom: 0.75rem; }
+    .additional-context, .more-images { margin-top: 0.6rem; }
+    .additional-context summary, .more-images summary { cursor: pointer; font-weight: 650; }
+    .page-footer { margin-top: 1.5rem; color: var(--muted); font-size: 0.72rem; text-align: center; }
+    @media (max-width: 40rem) {
+      body { padding: 1.25rem 0.75rem; }
+      .page-header { align-items: flex-start; flex-direction: column; gap: 0.85rem; }
+      .brand-mark { flex-basis: 2.5rem; height: 2.5rem; border-radius: 0.7rem; }
+      .heading-group { flex: none; width: 100%; gap: 0.7rem; }
+      .format-list { text-align: left; padding-left: 3.2rem; }
+      .format-label { display: none; }
+      .overview > div { padding: 0.85rem 0.7rem; }
+      .overview dd { font-size: 1.45rem; }
+      .overview dt { font-size: 0.7rem; }
+      .toolbar { position: static; flex-direction: column; align-items: stretch; gap: 0.7rem; padding: 0.85rem; }
+      .search-field, .count { flex: auto; max-width: none; }
+      .count { text-align: left; }
+      .section-heading { align-items: flex-start; flex-direction: column; gap: 0.2rem; }
+    }
+    @media print {
+      body { padding: 0; background: #fff; }
+      .toolbar { position: static; box-shadow: none; }
+      .table-scroll { overflow: visible; box-shadow: none; }
+      table { min-width: 0; table-layout: auto; }
+    }
   </style>
 </head>
 <body>
-  <h1>Codex Project Chat Export Index</h1>
-  <p class="meta">Generated: ${htmlEscape(generatedAt)}</p>${profileNote}
+  <main>
+  <header class="page-header">
+    <div class="heading-group">
+      <span class="brand-mark" aria-hidden="true"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" focusable="false"><path d="M5 4h14v11H9l-4 4V4Z"/><path d="M8 8h8M8 11h5"/></svg></span>
+      <div class="heading-copy">
+        <p class="eyebrow">Conversation archive</p>
+        <h1>Codex Project Chat Export Index</h1>
+        <p class="meta">Generated: ${htmlEscape(generatedAt)}</p>${profileNote}
+      </div>
+    </div>
+    ${formatBadges ? `<div class="format-list"><span class="format-label">Available formats</span><div class="format-badges">${formatBadges}</div></div>` : ""}
+  </header>
+  <dl class="overview" aria-label="Export totals">
+    <div><dt>Sessions exported</dt><dd>${rows.length}</dd></div>
+    <div><dt>Main list</dt><dd>${mainRows.length}</dd></div>
+    <div><dt>${guardianSectionLabel}</dt><dd>${guardianRows.length}</dd></div>
+  </dl>
   <div class="toolbar">
-    <label for="filter">Filter sessions</label>
-    <input id="filter" type="search" placeholder="${filterPlaceholder}" autocomplete="off">
-    <span class="count" id="count">${rows.length} sessions</span>
+    <div class="search-field">
+      <label for="filter">Filter sessions</label>
+      <div class="input-shell"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" aria-hidden="true" focusable="false"><circle cx="10.5" cy="10.5" r="6.5"/><path d="m16 16 4 4"/></svg><input id="filter" type="search" placeholder="${filterPlaceholder}" autocomplete="off"></div>
+    </div>
+    <span class="count" id="count" role="status">Search covers ${rows.length} ${rows.length === 1 ? "session" : "sessions"}</span>
   </div>
-  <table>
-    <thead><tr>${header}</tr></thead>
-    <tbody>
-${bodyRows}
-    </tbody>
-  </table>
+  ${mainRows.length ? `<div class="section-heading"><h2>Session files</h2><p>Choose a format to open a conversation.</p></div>${renderTable(mainRows)}` : ""}
+  ${guardianRows.length ? `<details id="guardian-reviews">
+    <summary>${guardianSectionLabel} <span class="summary-count">${guardianRows.length}</span></summary>
+    ${renderTable(guardianRows, guardianSectionLabel)}
+  </details>` : ""}
+  <footer class="page-footer">Codex Project Chat Exporter · Local conversation archive</footer>
+  </main>
   <script>
     const input = document.getElementById("filter");
     const count = document.getElementById("count");
     const rows = Array.from(document.querySelectorAll("tbody tr"));
+    const guardian = document.getElementById("guardian-reviews");
+    const totalLabel = count.textContent;
+    let searching = false;
+    let previouslyOpen = false;
     function applyFilter() {
       const terms = input.value.toLowerCase().trim().split(/\\s+/).filter(Boolean);
+      const active = terms.length > 0;
+      if (guardian && active && !searching) previouslyOpen = guardian.open;
       let visible = 0;
+      let internal = 0;
       for (const row of rows) {
         const haystack = row.dataset.search || "";
         const show = terms.every((term) => haystack.includes(term));
         row.hidden = !show;
-        if (show) visible += 1;
+        if (show) {
+          visible += 1;
+          if (guardian?.contains(row)) internal += 1;
+        }
       }
-      count.textContent = visible + (visible === 1 ? " session" : " sessions");
+      if (guardian) {
+        guardian.hidden = active && !internal;
+        if (active || searching) guardian.open = active ? internal > 0 : previouslyOpen;
+      }
+      searching = active;
+      count.textContent = active
+        ? visible + " of " + rows.length + (rows.length === 1 ? " session" : " sessions") + " · Main list (" + (visible - internal) + ") · ${guardianSectionLabel} (" + internal + ")"
+        : totalLabel;
     }
     input.addEventListener("input", applyFilter);
   </script>
@@ -5436,8 +6077,12 @@ export {
   parseArgs,
   portableBasename,
   redactSecrets,
+  readSessionIndex,
   readSessionMeta,
   readSessionDiscoveryMeta,
+  partitionRolloutSources,
+  preflightRetryBase,
+  summarizeRecordedSources,
   readSessionRoutingMeta,
   readTopLevelJsonEventType,
   recordedPathIdentity,

@@ -11,6 +11,7 @@ import zlib from "node:zlib";
 import JSZip from "jszip";
 
 import { exportArchive, INCOMPLETE_MARKER_NAME, readSessionDiscoveryMeta } from "../bin/export-codex-project-chats.mjs";
+import { createRolloutReadStream } from "../lib/rollout-source.mjs";
 import { validateCanonicalPdf } from "../lib/pdf-renderer.mjs";
 
 const zstdCompress = typeof zlib.zstdCompress === "function" ? promisify(zlib.zstdCompress) : null;
@@ -167,7 +168,7 @@ test("paginated child reconstructs an archived parent prefix once across every r
     const result = await exportArchive({
       codexHome,
       scope: "recorded-project",
-      recordedProjectPath: PROJECT_CHILD,
+      recordedProjectPath: PROJECT_CHILD, historyProjects: [PROJECT_PARENT],
       outputDirectory: output,
       exportProfile: "complete",
       includeTools: false,
@@ -219,8 +220,8 @@ test("tool selection applies equally to inherited and child records", async () =
     await createParentChild(codexHome);
     const hidden = path.join(temp, "hidden");
     const visible = path.join(temp, "visible");
-    await exportArchive({ codexHome, scope: "recorded-project", recordedProjectPath: PROJECT_CHILD, outputDirectory: hidden, exportProfile: "readable" });
-    await exportArchive({ codexHome, scope: "recorded-project", recordedProjectPath: PROJECT_CHILD, outputDirectory: visible, exportProfile: "readable", includeTools: true });
+    await exportArchive({ codexHome, scope: "recorded-project", recordedProjectPath: PROJECT_CHILD, historyProjects: [PROJECT_PARENT], outputDirectory: hidden, exportProfile: "readable" });
+    await exportArchive({ codexHome, scope: "recorded-project", recordedProjectPath: PROJECT_CHILD, historyProjects: [PROJECT_PARENT], outputDirectory: visible, exportProfile: "readable", includeTools: true });
     assert.equal((await transcriptText(hidden)).markdown.includes("PARENT_PREFIX_TOOL"), false);
     const visibleMarkdown = (await transcriptText(visible)).markdown;
     assert.equal(visibleMarkdown.includes("PARENT_PREFIX_TOOL"), true);
@@ -241,7 +242,7 @@ test("Source snapshots preserve Child Raw plus the exact bounded Parent closure"
     const root = path.join(temp, "codex-home");
     const fixture = await createParentChild(root);
     const output = path.join(temp, "output");
-    await exportArchive({ codexHome: root, scope: "recorded-project", recordedProjectPath: PROJECT_CHILD, outputDirectory: output, exportProfile: "source-snapshots" });
+    await exportArchive({ codexHome: root, scope: "recorded-project", recordedProjectPath: PROJECT_CHILD, historyProjects: [PROJECT_PARENT], outputDirectory: output, exportProfile: "source-snapshots" });
     const manifest = JSON.parse(await fs.readFile(path.join(output, "manifest.json"), "utf8"));
     const segment = manifest.history_reference_closure[0].segments[0];
     assert.equal(manifest.sessions[0].markdown_file, "");
@@ -270,7 +271,7 @@ test("a reverted Parent resolves by rollout ID while retaining its stable thread
     await writeRollout(root, "archived", parentTimestamp, stableThreadId, parent, PARENT_ID);
     await writeRollout(root, "active", childTimestamp, CHILD_ID, [sessionMeta(CHILD_ID, PROJECT_CHILD, childTimestamp, { forked_from_id: stableThreadId, history_base: boundary }, 2), assistant(3, "REVERTED_CHILD_DELTA", childTimestamp)]);
     const output = path.join(temp, "output");
-    await exportArchive({ codexHome: root, scope: "recorded-project", recordedProjectPath: PROJECT_CHILD, outputDirectory: output, exportProfile: "complete" });
+    await exportArchive({ codexHome: root, scope: "recorded-project", recordedProjectPath: PROJECT_CHILD, historyProjects: [PROJECT_PARENT], outputDirectory: output, exportProfile: "complete" });
     const manifest = JSON.parse(await fs.readFile(path.join(output, "manifest.json"), "utf8"));
     const segment = manifest.history_reference_closure[0].segments[0];
     assert.equal(segment.rollout_id, PARENT_ID);
@@ -296,7 +297,7 @@ test("a reverted Child retains its stable thread ID after Complete Raw publicati
     ];
     await writeRollout(codexHome, "active", childTimestamp, CHILD_ID, child, GRANDCHILD_ID);
     const output = path.join(temp, "output");
-    await exportArchive({ codexHome, scope: "recorded-project", recordedProjectPath: PROJECT_CHILD, outputDirectory: output, exportProfile: "complete", pathStyle: "readable" });
+    await exportArchive({ codexHome, scope: "recorded-project", recordedProjectPath: PROJECT_CHILD, historyProjects: [PROJECT_PARENT], outputDirectory: output, exportProfile: "complete", pathStyle: "readable" });
     const manifest = JSON.parse(await fs.readFile(path.join(output, "manifest.json"), "utf8"));
     assert.equal(manifest.sessions[0].session_id, CHILD_ID);
     assert.match(manifest.sessions[0].source_original_filename, new RegExp(`${CHILD_ID}_${GRANDCHILD_ID}\\.jsonl$`));
@@ -349,7 +350,7 @@ test("byte-identical active and archived sources remain visible but produce one 
       assistant(3, "IDENTICAL_CHILD", childTime),
     ]);
     const output = path.join(temp, "output");
-    await exportArchive({ codexHome: root, scope: "recorded-project", recordedProjectPath: PROJECT_CHILD, outputDirectory: output, exportProfile: "complete" });
+    await exportArchive({ codexHome: root, scope: "recorded-project", recordedProjectPath: PROJECT_CHILD, historyProjects: [PROJECT_PARENT], outputDirectory: output, exportProfile: "complete" });
     const manifest = JSON.parse(await fs.readFile(path.join(output, "manifest.json"), "utf8"));
     const parentSources = manifest.coverage.physical_sources.filter((source) => source.thread_id === PARENT_ID);
     assert.equal(parentSources.length, 2);
@@ -380,7 +381,7 @@ test("a history reference can target a noncanonical rollout alias after full-byt
       assistant(3, "NONCANONICAL_ALIAS_CHILD", childTime),
     ]);
     const output = path.join(temp, "output");
-    await exportArchive({ codexHome: root, scope: "recorded-project", recordedProjectPath: PROJECT_CHILD, outputDirectory: output, exportProfile: "complete" });
+    await exportArchive({ codexHome: root, scope: "recorded-project", recordedProjectPath: PROJECT_CHILD, historyProjects: [PROJECT_PARENT], outputDirectory: output, exportProfile: "complete" });
     const manifest = JSON.parse(await fs.readFile(path.join(output, "manifest.json"), "utf8"));
     assert.equal(manifest.history_reference_closure[0].segments[0].rollout_id, GRANDCHILD_ID);
     const markdown = (await transcriptText(output)).markdown;
@@ -417,7 +418,7 @@ test("duplicate, regressive and skipped inner ordinals remain visible in parent 
     ];
     const childFile = await writeRollout(root, "active", childTime, CHILD_ID, child);
     const output = path.join(temp, "output");
-    await exportArchive({ codexHome: root, scope: "recorded-project", recordedProjectPath: PROJECT_CHILD, outputDirectory: output, exportProfile: "complete" });
+    await exportArchive({ codexHome: root, scope: "recorded-project", recordedProjectPath: PROJECT_CHILD, historyProjects: [PROJECT_PARENT], outputDirectory: output, exportProfile: "complete" });
     const manifest = JSON.parse(await fs.readFile(path.join(output, "manifest.json"), "utf8"));
     const markdown = (await transcriptText(output)).markdown;
     for (const marker of ["PREFIX_LATER_USER", "PREFIX_LATER_ASSISTANT", "CHILD_LATER_USER", "CHILD_LATER_ASSISTANT"]) assert.match(markdown, new RegExp(marker));
@@ -461,7 +462,7 @@ test("history references fail closed for missing, ambiguous, cyclic and invalid 
         const root = path.join(temp, "codex-home");
         await arrange(root);
         await assert.rejects(
-          () => exportArchive({ codexHome: root, scope: "recorded-project", recordedProjectPath: PROJECT_CHILD, outputDirectory: path.join(temp, "output"), exportProfile: "readable" }),
+          () => exportArchive({ codexHome: root, scope: "recorded-project", recordedProjectPath: PROJECT_CHILD, historyProjects: [PROJECT_PARENT], outputDirectory: path.join(temp, "output"), exportProfile: "readable" }),
           (error) => errorCode(expected)(error) && (!relationStatus || error.relationStatus === relationStatus),
         );
       } finally {
@@ -488,7 +489,7 @@ test("multiple parent files may alias one validated prefix without claiming full
       assistant(3, "PREFIX_ALIAS_CHILD", childTime),
     ]);
     const output = path.join(temp, "output");
-    await exportArchive({ codexHome: root, scope: "recorded-project", recordedProjectPath: PROJECT_CHILD, outputDirectory: output, exportProfile: "complete" });
+    await exportArchive({ codexHome: root, scope: "recorded-project", recordedProjectPath: PROJECT_CHILD, historyProjects: [PROJECT_PARENT], outputDirectory: output, exportProfile: "complete" });
     const manifest = JSON.parse(await fs.readFile(path.join(output, "manifest.json"), "utf8"));
     const aliases = manifest.coverage.physical_sources.filter((source) => source.rollout_id === PARENT_ID);
     assert.equal(aliases.length, 2);
@@ -518,7 +519,7 @@ test("paginated source and Child metadata ordinals are validated", async (t) => 
         const historyBase = { thread_id: PARENT_ID, end_ordinal_exclusive: parentOrdinal + 2, end_byte_offset: bytes.length };
         await writeRollout(root, "active", parentTimestamp, PARENT_ID, parent);
         await writeRollout(root, "active", childTimestamp, CHILD_ID, [sessionMeta(CHILD_ID, PROJECT_CHILD, childTimestamp, { forked_from_id: PARENT_ID, history_base: historyBase }, childOrdinal), assistant(childOrdinal + 1, "ORDINAL_CHILD", childTimestamp)]);
-        await assert.rejects(() => exportArchive({ codexHome: root, scope: "recorded-project", recordedProjectPath: PROJECT_CHILD, outputDirectory: path.join(temp, "output"), exportProfile: "readable" }), errorCode(expected));
+        await assert.rejects(() => exportArchive({ codexHome: root, scope: "recorded-project", recordedProjectPath: PROJECT_CHILD, historyProjects: [PROJECT_PARENT], outputDirectory: path.join(temp, "output"), exportProfile: "readable" }), errorCode(expected));
       } finally {
         await fs.rm(temp, { recursive: true, force: true });
       }
@@ -544,7 +545,7 @@ test("history boundaries reject negative, past-end, inside-record and ordinal-mi
         const base = prefixBoundary(parent).historyBase;
         await writeRollout(root, "active", parentTimestamp, PARENT_ID, parent);
         await writeRollout(root, "active", childTimestamp, CHILD_ID, [sessionMeta(CHILD_ID, PROJECT_CHILD, childTimestamp, { forked_from_id: PARENT_ID, history_base: mutate(base) })]);
-        await assert.rejects(() => exportArchive({ codexHome: root, scope: "recorded-project", recordedProjectPath: PROJECT_CHILD, outputDirectory: path.join(temp, "output"), exportProfile: "readable" }), errorCode(expected));
+        await assert.rejects(() => exportArchive({ codexHome: root, scope: "recorded-project", recordedProjectPath: PROJECT_CHILD, historyProjects: [PROJECT_PARENT], outputDirectory: path.join(temp, "output"), exportProfile: "readable" }), errorCode(expected));
       } finally {
         await fs.rm(temp, { recursive: true, force: true });
       }
@@ -604,12 +605,12 @@ test("shared parent prefixes are stored once and accepted by previous-generation
       await writeRollout(root, "active", timestamp, id, [sessionMeta(id, PROJECT_CHILD, timestamp, { forked_from_id: PARENT_ID, history_base: historyBase }, 2), assistant(3, marker, timestamp)]);
     }
     const output = path.join(temp, "output");
-    await exportArchive({ codexHome: root, scope: "recorded-project", recordedProjectPath: PROJECT_CHILD, outputDirectory: output, exportProfile: "complete" });
+    await exportArchive({ codexHome: root, scope: "recorded-project", recordedProjectPath: PROJECT_CHILD, historyProjects: [PROJECT_PARENT], outputDirectory: output, exportProfile: "complete" });
     const firstManifest = JSON.parse(await fs.readFile(path.join(output, "manifest.json"), "utf8"));
     const segments = firstManifest.history_reference_closure.flatMap((closure) => closure.segments);
     assert.equal(new Set(segments.map((segment) => segment.snapshot_file)).size, 1);
     assert.equal((await filesWithExtension(path.join(output, "raw", "history-prefixes"), ".jsonl")).length, 1);
-    await exportArchive({ codexHome: root, scope: "recorded-project", recordedProjectPath: PROJECT_CHILD, outputDirectory: output, exportProfile: "complete" });
+    await exportArchive({ codexHome: root, scope: "recorded-project", recordedProjectPath: PROJECT_CHILD, historyProjects: [PROJECT_PARENT], outputDirectory: output, exportProfile: "complete" });
     assert.equal((await filesWithExtension(path.join(output, "raw", "history-prefixes"), ".jsonl")).length, 1);
   } finally {
     await fs.rm(temp, { recursive: true, force: true });
@@ -629,7 +630,7 @@ test("cancellation during parent-prefix publication preserves foreign files and 
     await assert.rejects(() => exportArchive({
       codexHome: root,
       scope: "recorded-project",
-      recordedProjectPath: PROJECT_CHILD,
+      recordedProjectPath: PROJECT_CHILD, historyProjects: [PROJECT_PARENT],
       outputDirectory: output,
       exportProfile: "complete",
       abortSignal: controller.signal,
@@ -668,7 +669,7 @@ test("cancellation during inherited parent streaming stops before a completed ex
     await assert.rejects(() => exportArchive({
       codexHome: root,
       scope: "recorded-project",
-      recordedProjectPath: PROJECT_CHILD,
+      recordedProjectPath: PROJECT_CHILD, historyProjects: [PROJECT_PARENT],
       outputDirectory: output,
       exportProfile: "readable",
       abortSignal: controller.signal,
@@ -690,7 +691,7 @@ test("a parent changed during prefix publication fails closed", async () => {
     await assert.rejects(() => exportArchive({
       codexHome: root,
       scope: "recorded-project",
-      recordedProjectPath: PROJECT_CHILD,
+      recordedProjectPath: PROJECT_CHILD, historyProjects: [PROJECT_PARENT],
       outputDirectory: path.join(temp, "output"),
       exportProfile: "complete",
       _historyOptions: {
@@ -717,7 +718,7 @@ test("a child changed between metadata and delta streaming fails closed", async 
     await assert.rejects(() => exportArchive({
       codexHome,
       scope: "recorded-project",
-      recordedProjectPath: PROJECT_CHILD,
+      recordedProjectPath: PROJECT_CHILD, historyProjects: [PROJECT_PARENT],
       outputDirectory: output,
       exportProfile: "readable",
       _readerOptions: {
@@ -753,7 +754,7 @@ test("final verification rejects a published prefix changed after its initial ha
     await assert.rejects(() => exportArchive({
       codexHome: root,
       scope: "recorded-project",
-      recordedProjectPath: PROJECT_CHILD,
+      recordedProjectPath: PROJECT_CHILD, historyProjects: [PROJECT_PARENT],
       outputDirectory: output,
       exportProfile: "complete",
       _historyOptions: {
@@ -806,7 +807,7 @@ test("project selection cannot silently omit an unclassifiable oversized metadat
     await assert.rejects(() => exportArchive({
       codexHome: root,
       scope: "recorded-project",
-      recordedProjectPath: PROJECT_CHILD,
+      recordedProjectPath: PROJECT_CHILD, historyProjects: [PROJECT_PARENT],
       outputDirectory: path.join(temp, "output"),
       exportProfile: "complete",
     }), errorCode("SESSION_METADATA_LIMIT_EXCEEDED"));
@@ -815,7 +816,7 @@ test("project selection cannot silently omit an unclassifiable oversized metadat
   }
 });
 
-test("compressed rollouts are discovered but fail explicitly before export", { skip: !zstdCompress }, async () => {
+test("compressed rollouts preserve original Raw bytes and render the complete decoded stream", { skip: !zstdCompress }, async () => {
   const temp = await fs.realpath(await fs.mkdtemp(path.join(os.tmpdir(), "paginated-history-zstd-")));
   try {
     const root = path.join(temp, "codex-home");
@@ -829,7 +830,19 @@ test("compressed rollouts are discovered but fail explicitly before export", { s
     assert.equal(discovery.compressed, true);
     assert.equal(discovery.id, CHILD_ID);
     assert.equal(discovery.cwd, PROJECT_CHILD);
-    await assert.rejects(() => exportArchive({ codexHome: root, scope: "recorded-project", recordedProjectPath: PROJECT_CHILD, outputDirectory: path.join(temp, "output"), exportProfile: "readable" }), errorCode("COMPRESSED_ROLLOUT_UNSUPPORTED"));
+    const original = await fs.readFile(compressed);
+    for (const exportProfile of ["complete", "readable", "source-snapshots"]) {
+      const outputDirectory = path.join(temp, exportProfile);
+      const result = await exportArchive({ codexHome: root, scope: "recorded-project", recordedProjectPath: PROJECT_CHILD, historyProjects: [PROJECT_PARENT], outputDirectory, exportProfile });
+      const row = result.rows[0];
+      assert.equal(row.logical_jsonl_sha256, createHash("sha256").update(jsonl(records)).digest("hex"));
+      if (exportProfile !== "readable") {
+        assert.deepEqual(await fs.readFile(path.join(outputDirectory, row.raw_export_file)), original);
+        assert.equal(row.raw_sha256, createHash("sha256").update(original).digest("hex"));
+      }
+      if (exportProfile !== "source-snapshots") assert.match((await transcriptText(outputDirectory)).markdown, /COMPRESSED_CONTENT/);
+    }
+    assert.deepEqual(await fs.readFile(compressed), original);
 
     const corrupt = path.join(directory, `${rolloutName("2026-09-01T15:00:00.000Z", GRANDCHILD_ID)}.zst`);
     await fs.writeFile(corrupt, Buffer.from("not-zstandard", "utf8"));
@@ -839,7 +852,7 @@ test("compressed rollouts are discovered but fail explicitly before export", { s
   }
 });
 
-test("a compressed Parent reference fails before history-prefix reconstruction", { skip: !zstdCompress }, async () => {
+test("a compressed Parent prefix reconstructs with a plain child and verifies in selected-full and derived form", { skip: !zstdCompress }, async () => {
   const temp = await fs.realpath(await fs.mkdtemp(path.join(os.tmpdir(), "paginated-history-zstd-parent-")));
   try {
     const root = path.join(temp, "codex-home");
@@ -851,16 +864,113 @@ test("a compressed Parent reference fails before history-prefix reconstruction",
     await fs.mkdir(archived, { recursive: true });
     await fs.writeFile(path.join(archived, `${rolloutName(parentTimestamp, PARENT_ID)}.zst`), await zstdCompress(jsonl(parent)));
     await writeRollout(root, "active", childTimestamp, CHILD_ID, [sessionMeta(CHILD_ID, PROJECT_CHILD, childTimestamp, { forked_from_id: PARENT_ID, history_base: boundary }, 2), assistant(3, "CHILD", childTimestamp)]);
-    await assert.rejects(() => exportArchive({
-      codexHome: root,
-      scope: "recorded-project",
-      recordedProjectPath: PROJECT_CHILD,
-      outputDirectory: path.join(temp, "output"),
-      exportProfile: "readable",
-    }), errorCode("COMPRESSED_ROLLOUT_UNSUPPORTED"));
+    for (const scope of ["recorded-project", "all"]) {
+      const outputDirectory = path.join(temp, scope);
+      const result = await exportArchive({ codexHome: root, scope, ...(scope === "all" ? {} : { recordedProjectPath: PROJECT_CHILD, historyProjects: [PROJECT_PARENT] }), outputDirectory, exportProfile: "complete" });
+      const child = result.rows.find(row => row.session_id === CHILD_ID);
+      const markdown = await fs.readFile(path.join(outputDirectory, child.markdown_file), "utf8");
+      assert.match(markdown, /COMPRESSED_PARENT/);
+      assert.match(markdown, /CHILD/);
+      const segment = child.history_reference.segments[0];
+      assert.equal(segment.source_representation, "jsonl_zstd");
+      assert.equal(segment.snapshot_kind, scope === "all" ? "SELECTED_FULL_SOURCE" : "DERIVED_EXACT_PREFIX");
+      assert.equal(segment.prefix_sha256, createHash("sha256").update(jsonl(parent)).digest("hex"));
+      const snapshot = await fs.readFile(path.join(outputDirectory, segment.snapshot_file));
+      assert.deepEqual(scope === "all" ? zlib.zstdDecompressSync(snapshot) : snapshot, Buffer.from(jsonl(parent)));
+    }
   } finally {
     await fs.rm(temp, { recursive: true, force: true });
   }
+});
+
+test("compressed deltas and inherited prefixes retain exact bytes across frames, profiles and reruns", { skip: !zstdCompress }, async () => {
+  const temp = await fs.realpath(await fs.mkdtemp(path.join(os.tmpdir(), "zstd-closure-")));
+  try {
+    const codexHome = path.join(temp, "home");
+    const fixture = await createParentChild(codexHome, { parentStorage: "archived" });
+    const originals = new Map();
+    for (const file of [fixture.parentFile, fixture.childFile]) {
+      const bytes = await fs.readFile(file);
+      const mid = Math.floor(bytes.length / 2);
+      const skip = Buffer.from([0x50, 0x2a, 0x4d, 0x18, 2, 0, 0, 0, 0x80, 0xff]);
+      const encoded = Buffer.concat([await zstdCompress(bytes.subarray(0, mid)), skip, await zstdCompress(bytes.subarray(mid))]);
+      originals.set(file + ".zst", encoded);
+      await fs.writeFile(file + ".zst", encoded);
+      await fs.unlink(file);
+    }
+    const options = { codexHome, scope: "recorded-project", recordedProjectPath: PROJECT_CHILD, historyProjects: [PROJECT_PARENT],
+      outputDirectory: path.join(temp, "out"), exportProfile: "complete", documentFormats: ["docx", "pdf"] };
+    for (let run = 0; run < 2; run++) {
+      const result = await exportArchive(options);
+      const row = result.rows[0];
+      const out = relative => path.join(options.outputDirectory, relative);
+      assert.deepEqual(await fs.readFile(out(row.raw_export_file)), originals.get(fixture.childFile + ".zst"));
+      assert.deepEqual(await fs.readFile(out(row.history_reference.segments[0].snapshot_file)), Buffer.from(jsonl(fixture.parentPrefix)));
+      const markdown = await fs.readFile(out(row.markdown_file), "utf8");
+      assert.match(markdown, /PARENT_PREFIX_ASSISTANT/);
+      assert.doesNotMatch(markdown, /PARENT_AFTER_BOUNDARY/);
+      assert.match(await docxText(options.outputDirectory), /PARENT_PREFIX_ASSISTANT/);
+      await validateCanonicalPdf(await fs.readFile(out(row.pdf_file)));
+      assert.equal(result.assetSummary.uniqueAssets, 1);
+      for (const [file, bytes] of originals) assert.deepEqual(await fs.readFile(file), bytes);
+    }
+  } finally { await fs.rm(temp, { recursive: true, force: true }); }
+});
+
+test("truncated frames, checksum failures and trailing junk invalidate even a compressed parent suffix", { skip: !zstdCompress }, async () => {
+  const temp = await fs.realpath(await fs.mkdtemp(path.join(os.tmpdir(), "zstd-damaged-")));
+  try {
+    const codexHome = path.join(temp, "home");
+    const fixture = await createParentChild(codexHome, { parentStorage: "archived" });
+    const prefix = await zstdCompress(jsonl(fixture.parentPrefix));
+    const suffix = await zstdCompress(jsonl(fixture.parentRecords.slice(fixture.parentPrefix.length)), { params: { [zlib.constants.ZSTD_c_checksumFlag]: 1 } });
+    const checksum = Buffer.from(suffix);
+    checksum[checksum.length - 1] ^= 1;
+    await fs.unlink(fixture.parentFile);
+    const fragments = [suffix.subarray(0, 1), suffix.subarray(0, -5), suffix.subarray(0, -1), checksum, Buffer.from("junk")];
+    for (const [i, bad] of fragments.entries()) {
+      const damaged = Buffer.concat([prefix, bad]);
+      const file = fixture.parentFile + ".zst";
+      await fs.writeFile(file, damaged);
+      const outputDirectory = path.join(temp, "out-" + i);
+      await assert.rejects(() => exportArchive({ codexHome, scope: "recorded-project", recordedProjectPath: PROJECT_CHILD, historyProjects: [PROJECT_PARENT],
+        outputDirectory, exportProfile: "complete" }), errorCode("COMPRESSED_ROLLOUT_INVALID"));
+      assert.equal(fsSync.existsSync(path.join(outputDirectory, "manifest.json")), false);
+      assert.deepEqual(await fs.readFile(file), damaged);
+    }
+  } finally { await fs.rm(temp, { recursive: true, force: true }); }
+});
+
+test("an active compressed stream cancels and an export detects a replaced, equal-length parent", { skip: !zstdCompress }, async () => {
+  const temp = await fs.realpath(await fs.mkdtemp(path.join(os.tmpdir(), "zstd-cancel-")));
+  try {
+    const codexHome = path.join(temp, "home");
+    const fixture = await createParentChild(codexHome, { parentStorage: "archived" });
+    const file = fixture.parentFile + ".zst";
+    const original = await zstdCompress(await fs.readFile(fixture.parentFile));
+    await fs.writeFile(file, original);
+    await fs.unlink(fixture.parentFile);
+    const abort = new AbortController();
+    const stream = createRolloutReadStream(file, { highWaterMark: 1, signal: abort.signal, onPhysicalChunk: () => abort.abort() });
+    await assert.rejects(async () => { for await (const _ of stream) {} }, { name: "AbortError" });
+    for (const mode of ["cancel", "replace"]) {
+      const outputDirectory = path.join(temp, mode);
+      const controller = new AbortController();
+      await assert.rejects(() => exportArchive({ codexHome, scope: "recorded-project", recordedProjectPath: PROJECT_CHILD, historyProjects: [PROJECT_PARENT],
+        outputDirectory, exportProfile: "complete", abortSignal: controller.signal,
+        onProgress(event) {
+          if (event.phase !== "writing") return;
+          if (mode === "cancel") controller.abort();
+          else {
+            fsSync.renameSync(file, file + ".original");
+            fsSync.writeFileSync(file, original);
+          }
+        } }), errorCode(mode === "cancel" ? "EXPORT_CANCELLED" : "SOURCE_CHANGED_DURING_EXPORT"));
+      assert.ok(fsSync.existsSync(path.join(outputDirectory, INCOMPLETE_MARKER_NAME)));
+      assert.equal(fsSync.existsSync(path.join(outputDirectory, ".codex-export.lock")), false);
+      assert.deepEqual(await fs.readFile(file), original);
+    }
+  } finally { await fs.rm(temp, { recursive: true, force: true }); }
 });
 
 test("an uncompressed rollout shadows its compressed sibling deterministically", { skip: !zstdCompress }, async () => {
@@ -879,4 +989,129 @@ test("an uncompressed rollout shadows its compressed sibling deterministically",
   } finally {
     await fs.rm(temp, { recursive: true, force: true });
   }
+});
+
+test("a fork inherits the parent's readable messages but only its own Guardian origin", async () => {
+  const temp = await fs.realpath(await fs.mkdtemp(path.join(os.tmpdir(), "guardian-history-")));
+  const codexHome = path.join(temp, "source");
+  try {
+    const start = "2026-09-01T10:00:00.000Z";
+    const later = "2026-09-01T11:00:00.000Z";
+    const parent = [sessionMeta(PARENT_ID, PROJECT_PARENT, start, { thread_source: "guardian_review" }), assistant(1, "Inherited answer.", start)];
+    const { historyBase } = prefixBoundary(parent);
+    await writeRollout(codexHome, "active", start, PARENT_ID, parent);
+    await writeRollout(codexHome, "active", later, CHILD_ID, [
+      sessionMeta(CHILD_ID, PROJECT_CHILD, later, { forked_from_id: PARENT_ID, history_base: historyBase }, 2),
+    ]);
+    const result = await exportArchive({ codexHome, outputDirectory: path.join(temp, "out"), scope: "all" });
+    const manifest = JSON.parse(await fs.readFile(result.manifestPath, "utf8"));
+    const html = await fs.readFile(result.htmlIndexPath, "utf8");
+    assert.ok(!html.includes('<details id="guardian-reviews">'));
+    assert.equal(manifest.sessions.length, 2);
+    for (const row of manifest.sessions) {
+      const markdown = await fs.readFile(path.join(result.outputDirectory, row.markdown_file), "utf8");
+      assert.ok(markdown.includes("Inherited answer."));
+      assert.ok(!markdown.includes("no conversation messages to display"));
+      const link = 'href="' + row.markdown_file.replaceAll("\\", "/") + '"';
+      const indexRow = html.split("<tr data-search=").map(part => part.split("</tr>")[0]).find(part => part.includes(link));
+      assert.ok(indexRow, "both readable sessions remain in the main list");
+      assert.equal(indexRow.includes("internal guardian reviews"), row.session_id === PARENT_ID);
+    }
+  } finally { await fs.rm(temp, { recursive: true, force: true }); }
+});
+
+test("a scoped export requires consent for the exact predecessor project and binds the approved source", async () => {
+  const temp = await fs.realpath(await fs.mkdtemp(path.join(os.tmpdir(), "history-consent-")));
+  try {
+    const codexHome = path.join(temp, "source");
+    const { parentFile } = await createParentChild(codexHome);
+    const options = { codexHome, scope: "recorded-project", recordedProjectPath: PROJECT_CHILD, outputDirectory: path.join(temp, "exports"), createExportSubdirectory: true };
+    await assert.rejects(exportArchive(options), { code: "HISTORY_PROJECT_CONFIRMATION_REQUIRED" });
+    await assert.rejects(exportArchive({ ...options, historyProjects: [PROJECT_UNKNOWN] }), { code: "HISTORY_PROJECT_CONFIRMATION_REQUIRED" });
+    const asked = [];
+    await assert.rejects(exportArchive({ ...options, onConfirmHistoryProject: cwd => { asked.push(cwd); return false; } }), { code: "EXPORT_CANCELLED" });
+    assert.deepEqual(asked, [PROJECT_PARENT]);
+    await assert.rejects(fs.access(options.outputDirectory), { code: "ENOENT" });
+    const accepted = await exportArchive({ ...options, onConfirmHistoryProject: cwd => cwd === PROJECT_PARENT });
+    assert.deepEqual(accepted.rows.map(row => row.session_id), [CHILD_ID]);
+    const view = (await transcriptText(accepted.outputDirectory)).markdown;
+    assert.ok(view.includes("PARENT_PREFIX_USER") && view.includes("CHILD_DELTA_USER"));
+    await assert.rejects(exportArchive({ ...options, onConfirmHistoryProject: async () => { await fs.appendFile(parentFile, "\n"); return true; } }), { code: "SOURCE_CHANGED_DURING_EXPORT" });
+  } finally { await fs.rm(temp, { recursive: true, force: true }); }
+});
+
+test("POSIX history consent distinguishes a literal terminal backslash in both directions", async () => {
+  const temp = await fs.realpath(await fs.mkdtemp(path.join(os.tmpdir(), "history-path-")));
+  try {
+    const plain = process.platform === "win32" ? "/synthetic/a" : path.join(temp, "project");
+    const literal = plain + "\\";
+    if (process.platform !== "win32") {
+      await fs.mkdir(plain);
+      await fs.mkdir(literal);
+      assert.notEqual((await fs.stat(plain)).ino, (await fs.stat(literal)).ino);
+    }
+    const timestamp = "2026-09-01T10:00:00.000Z";
+    for (const [actual, other] of [[plain, literal], [literal, plain]]) {
+      const root = path.join(temp, actual === plain ? "first" : "second");
+      const parent = [sessionMeta(PARENT_ID, actual, timestamp), assistant(1, "Confirmed parent", timestamp)];
+      await writeRollout(root, "active", timestamp, PARENT_ID, parent);
+      await writeRollout(root, "active", timestamp, CHILD_ID, [
+        sessionMeta(CHILD_ID, PROJECT_CHILD, timestamp, { history_base: prefixBoundary(parent).historyBase }, 2),
+        assistant(3, "Child", timestamp),
+      ]);
+      const opts = { codexHome: root, scope: "recorded-project", recordedProjectPath: PROJECT_CHILD,
+        outputDirectory: path.join(root, "exports"), createExportSubdirectory: true };
+      await assert.rejects(exportArchive({ ...opts, historyProjects: [other] }), { code: "HISTORY_PROJECT_CONFIRMATION_REQUIRED" });
+      assert.equal(fsSync.existsSync(opts.outputDirectory), false);
+      const accepted = await exportArchive({ ...opts, historyProjects: [actual] });
+      assert.deepEqual(accepted.rows.map(row => row.session_id), [CHILD_ID]);
+      assert.ok((await transcriptText(accepted.outputDirectory)).markdown.includes("Confirmed parent"));
+    }
+  } finally { await fs.rm(temp, { recursive: true, force: true }); }
+});
+
+test("compressed discovery caps OS bytes including read-ahead and limits frames before project routing", { skip: !zstdCompress }, async t => {
+  const temp = await fs.realpath(await fs.mkdtemp(path.join(os.tmpdir(), "discovery-budget-")));
+  try {
+    const file = path.join(temp, "bounded.jsonl.zst");
+    const metadata = await zstdCompress(jsonl([sessionMeta(CHILD_ID, PROJECT_CHILD, "2026-09-01T10:00:00Z")]));
+    const header = Buffer.alloc(8); header.writeUInt32LE(0x184d2a50);
+    const maxRecordBytes = 1024, physicalLimit = 128 * 1024 + maxRecordBytes;
+    const padding = Buffer.alloc(physicalLimit); header.writeUInt32LE(padding.length, 4);
+    await fs.writeFile(file, Buffer.concat([header, padding, metadata]));
+    let physical;
+    const io = { createReadStream(input, options) { physical = fsSync.createReadStream(input, options); return physical; } };
+    await assert.rejects(readSessionDiscoveryMeta(file, { maxRecordBytes, io }), { code: "SESSION_DISCOVERY_LIMIT_EXCEEDED" });
+    assert.equal(physical.bytesRead, physicalLimit);
+    assert.equal((await readSessionDiscoveryMeta(file)).cwd, PROJECT_CHILD);
+    // A successful first record can leave an outstanding OS read of the suffix.
+    await fs.writeFile(file, Buffer.concat([metadata, header, padding]));
+    const routed = await readSessionDiscoveryMeta(file, { maxRecordBytes, io });
+    assert.equal(physical.closed, true);
+    assert.equal(routed.discoverySnapshot.bytesRead, physical.bytesRead);
+    const controller = new AbortController();
+    const cancellingIo = { createReadStream(input, options) {
+      const stream = io.createReadStream(input, options);
+      stream.once("data", () => controller.abort());
+      return stream;
+    } };
+    await assert.rejects(readSessionDiscoveryMeta(file, { maxRecordBytes, io: cancellingIo, abortSignal: controller.signal }), error => {
+      assert.equal(physical.closed, true);
+      assert.ok(physical.bytesRead > 0);
+      assert.equal(error.bytesRead, physical.bytesRead);
+      return error.code === "EXPORT_CANCELLED";
+    });
+    const defaultLimit = (16 * 1024 + 128) * 1024;
+    header.writeUInt32LE(defaultLimit, 4);
+    await fs.writeFile(file, Buffer.concat([header, Buffer.alloc(defaultLimit), metadata]));
+    await assert.rejects(readSessionDiscoveryMeta(file, { io }), { code: "SESSION_DISCOVERY_LIMIT_EXCEEDED" });
+    assert.equal(physical.bytesRead, defaultLimit);
+    t.diagnostic("Observed physical file bytes at capped EOF: " + physicalLimit + " (small budget), " + physical.bytesRead + " (default)");
+    header.writeUInt32LE(0, 4);
+    const frameList = n => Buffer.concat([...Array(n).fill(header), metadata]);
+    await fs.writeFile(file, frameList(4096));
+    await assert.rejects(readSessionDiscoveryMeta(file), { code: "SESSION_DISCOVERY_LIMIT_EXCEEDED" });
+    await fs.writeFile(file, frameList(4095));
+    assert.equal((await readSessionDiscoveryMeta(file)).cwd, PROJECT_CHILD);
+  } finally { await fs.rm(temp, { recursive: true, force: true }); }
 });

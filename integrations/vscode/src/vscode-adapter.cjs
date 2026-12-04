@@ -124,7 +124,18 @@ function createExtensionAdapter(vscode, injected = {}) {
     });
   }
 
-  async function continueInteractiveExport(context, scope) {
+  async function continueInteractiveExport(context, scope, replacementBase) {
+    // The project picker itself opens session streams. Check a configured base first.
+    const configured = replacementBase || getUserOnlyConfigValue("outputDirectory", "");
+    if (configured) {
+      const base = validateAbsoluteOutputDirectory(configured);
+      if (!base) return undefined;
+      if (await baseIsFile(base)) {
+        await showDestinationCollision(context, { outputDirectory: base }, { code: "EXPORT_BASE_UNAVAILABLE" },
+          next => continueInteractiveExport(context, scope, next));
+        return undefined;
+      }
+    }
     let prepared;
     try {
       prepared = await resolveInteractiveSelection(context, scope);
@@ -142,7 +153,7 @@ function createExtensionAdapter(vscode, injected = {}) {
     const pickedFormats = await vscode.window.showQuickPick(DOCUMENT_FORMATS, { placeHolder: "Choose optional document formats" });
     if (!pickedFormats) return undefined;
     writeDiagnostic("document_formats_selected", { document_formats: pickedFormats.documentFormats });
-    return runExport(context, prepared.scopeOptions, pickedProfile.profile, pickedFormats.documentFormats, { ...prepared, lockHeld: true });
+    return runExport(context, prepared.scopeOptions, pickedProfile.profile, pickedFormats.documentFormats, { ...prepared, outputDirectory: replacementBase, lockHeld: true });
   }
 
   async function resolveInteractiveSelection(context, scope) {
@@ -223,49 +234,19 @@ function createExtensionAdapter(vscode, injected = {}) {
       return deps.discoverRecordedProjectInventory({ exporter, codexHome, abortSignal, onProgress });
     }
     const { files } = await enumeratePhysicalSources(codexHome, abortSignal);
-    const plainFiles = new Set(files
-      .filter((entry) => !entry.file.toLowerCase().endsWith(".jsonl.zst"))
-      .map((entry) => normalizedLocalPath(entry.file)));
-    const discoveredFiles = files.filter((entry) => !entry.file.toLowerCase().endsWith(".jsonl.zst")
-      || !plainFiles.has(normalizedLocalPath(entry.file.slice(0, -4))));
+    const { exportableFiles: discoveredFiles } = exporter.partitionRolloutSources(files);
     discoveredFiles.sort((left, right) => left.file.localeCompare(right.file));
     if (!discoveredFiles.length) throw createAdapterError("NO_SESSIONS", `No Codex session files were found under ${codexHome}.`);
-    const retained = new Map();
+    const entries = [];
     for (let index = 0; index < discoveredFiles.length; index += 1) {
       throwIfAdapterAborted(abortSignal);
       onProgress?.({ message: `Reading session metadata ${index + 1} of ${discoveredFiles.length}` });
       const entry = discoveredFiles[index];
       const meta = await exporter.readSessionDiscoveryMeta(entry.file, { abortSignal });
-      const key = meta.id || normalizedLocalPath(entry.file);
-      const existing = retained.get(key);
-      const candidate = { ...meta, file: entry.file, storage: entry.storage };
-      if (!existing || (existing.storage === "archived" && candidate.storage === "active")) retained.set(key, candidate);
+      entries.push({ ...meta, file: entry.file, sourceRootPath: entry.root, storage: entry.storage });
     }
     throwIfAdapterAborted(abortSignal);
-    const groups = new Map();
-    for (const meta of retained.values()) {
-      if (typeof meta.cwd !== "string" || !meta.cwd) continue;
-      const identityFunction = deps.recordedPathIdentity || exporter.recordedPathIdentity;
-      const identity = identityFunction(meta.cwd) || `literal\0${meta.cwd}`;
-      let group = groups.get(identity);
-      if (!group) {
-        group = { recordedPaths: new Set(), sessionCount: 0, sourceBytes: 0, firstSessionAt: "", lastSessionAt: "" };
-        groups.set(identity, group);
-      }
-      group.recordedPaths.add(meta.cwd);
-      group.sessionCount += 1;
-      group.sourceBytes += Number.isSafeInteger(meta.fileSize) && meta.fileSize > 0 ? meta.fileSize : 0;
-      const timestamp = Date.parse(meta.timestamp || "");
-      if (Number.isFinite(timestamp)) {
-        if (!group.firstSessionAt || timestamp < Date.parse(group.firstSessionAt)) group.firstSessionAt = new Date(timestamp).toISOString();
-        if (!group.lastSessionAt || timestamp > Date.parse(group.lastSessionAt)) group.lastSessionAt = new Date(timestamp).toISOString();
-      }
-    }
-    const projects = [...groups.values()].map((group) => {
-      const recordedPaths = [...group.recordedPaths].sort((left, right) => left.localeCompare(right));
-      return Object.freeze({ cwd: recordedPaths[0], recordedPaths: Object.freeze(recordedPaths), sessionCount: group.sessionCount, sourceBytes: group.sourceBytes, firstSessionAt: group.firstSessionAt, lastSessionAt: group.lastSessionAt });
-    }).sort((left, right) => left.cwd.localeCompare(right.cwd));
-    return Object.freeze({ projects: Object.freeze(projects), sessionCount: retained.size });
+    return exporter.summarizeRecordedSources(entries, abortSignal);
   }
 
   // Enumeration precedes both the UI's plain/zstd shadow selection and ID
@@ -387,7 +368,7 @@ function createExtensionAdapter(vscode, injected = {}) {
     const hasInjectedInventory = typeof deps.discoverRecordedProjectInventory === "function";
     const hasInjectedIdentity = typeof deps.recordedPathIdentity === "function" && typeof deps.sameRecordedPathIdentity === "function";
     const needsPathIdentity = scope !== "all";
-    if ((!hasInjectedInventory && typeof exporter?.readSessionDiscoveryMeta !== "function") || (needsPathIdentity && !hasInjectedIdentity && (typeof exporter?.recordedPathIdentity !== "function" || typeof exporter?.sameRecordedPathIdentity !== "function"))) {
+    if ((!hasInjectedInventory && ["readSessionDiscoveryMeta", "partitionRolloutSources", "summarizeRecordedSources"].some(name => typeof exporter?.[name] !== "function")) || (needsPathIdentity && !hasInjectedIdentity && (typeof exporter?.recordedPathIdentity !== "function" || typeof exporter?.sameRecordedPathIdentity !== "function"))) {
       throw createAdapterError("PACKAGED_EXPORTER_API_MISSING", "The packaged exporter does not provide the bounded project-discovery API.");
     }
   }
@@ -447,9 +428,14 @@ function createExtensionAdapter(vscode, injected = {}) {
     ensureDesktopLocalExtensionHost();
     if (!prepared.lockHeld) return withExclusiveExport(() => runExport(context, scopeOptions, explicitProfile, documentFormats, { ...prepared, lockHeld: true }));
     writeDiagnostic("adapter_export_start", { selected_scope: scopeOptions.scope, profile: explicitProfile || "complete" });
-    const outputDirectory = await resolveOutputDirectory();
+    const outputDirectory = prepared.outputDirectory || await resolveOutputDirectory();
     if (outputDirectory === null) return undefined;
     if (!outputDirectory) return undefined;
+    if (scopeOptions.scope !== "all" && await baseIsFile(outputDirectory)) {
+      await showDestinationCollision(context, { outputDirectory }, { code: "EXPORT_BASE_UNAVAILABLE" },
+        next => runExport(context, scopeOptions, explicitProfile, documentFormats, { ...prepared, outputDirectory: next }));
+      return undefined;
+    }
 
     const config = getConfig();
     const exporter = prepared.exporter || await deps.loadExporter(context);
@@ -459,6 +445,12 @@ function createExtensionAdapter(vscode, injected = {}) {
       workspacePath: scopeOptions.workspacePath,
       recordedProjectPath: scopeOptions.recordedProjectPath,
       outputDirectory,
+      createExportSubdirectory: true,
+      onConfirmHistoryProject: async cwd => {
+        const allow = "Include Referenced History";
+        const choice = await vscode.window.showWarningMessage("This export needs conversation history from an additional project. Include the referenced parts from " + displayRecordedPath(cwd) + " in this export?", { modal: true }, allow);
+        return choice === allow;
+      },
       exportProfile: configuredProfile,
       documentFormats: [...documentFormats],
       pathStyle: config.get("pathStyle", "short"),
@@ -489,14 +481,20 @@ function createExtensionAdapter(vscode, injected = {}) {
 
   // Each attempt gets fresh progress/cancellation hooks while keeping the user's
   // configured selection. Only the destination changes for a collision retry.
-  async function executeExport(context, exporter, selection, sourceBinding = null, isRetry = false) {
+  async function executeExport(context, exporter, selection, previousBinding = null) {
     ensureDesktopLocalExtensionHost();
     const adapterExportStartedAt = performance.now();
     const options = { ...selection, documentFormats: [...selection.documentFormats] };
+    const binding = previousBinding || { physical: null, selected: null };
+    options.onConfirmSources = fingerprint => {
+      if (previousBinding && !binding.awaitingFirstSelection && binding.selected !== fingerprint) throw createAdapterError("RECORDED_PROJECT_INVENTORY_CHANGED", "The confirmed session sources changed before the retry.");
+      binding.awaitingFirstSelection = false;
+      binding.selected = fingerprint;
+    };
     const { outputDirectory, exportProfile: configuredProfile } = options;
     outputChannel.appendLine(`Starting ${options.scope === "all" ? "all-session" : "workspace"} export.`);
     outputChannel.appendLine(`Export profile: ${configuredProfile}`);
-    outputChannel.appendLine(`Output directory: ${outputDirectory}`);
+    outputChannel.appendLine(`Output base folder: ${outputDirectory}`);
     if (options.workspacePath) outputChannel.appendLine(`Workspace: ${options.workspacePath}`);
 
     try {
@@ -512,9 +510,13 @@ function createExtensionAdapter(vscode, injected = {}) {
         if (diagnosticsEnabled()) options.onDiagnostic = (event) => recordDiagnostic(event);
         writeDiagnostic("core_call_start");
         try {
-          if (isRetry && options.scope !== "all") {
+          if (token?.isCancellationRequested) abortController.abort();
+          throwIfAdapterAborted(options.abortSignal);
+          if (previousBinding && options.scope !== "all") {
+            if (exporter.preflightRetryBase) await exporter.preflightRetryBase(options);
+            else if (deps.loadExporter === defaultLoadExporter) throw createAdapterError("PACKAGED_EXPORTER_API_MISSING", "The packaged exporter cannot verify the retry destination.");
             const current = await capturePhysicalSourceBinding(exporter, options.codexHome, options.abortSignal, options.onProgress);
-            if (!sourceBinding || current !== sourceBinding) {
+            if (!binding.physical || current !== binding.physical) {
               throw createAdapterError("RECORDED_PROJECT_INVENTORY_CHANGED", "The selected sessions changed before the collision retry. Review the project selection again.");
             }
             throwIfAdapterAborted(options.abortSignal);
@@ -525,8 +527,14 @@ function createExtensionAdapter(vscode, injected = {}) {
         } catch (error) {
           // Capture only after an actual collision, before offering a retry. A
           // second collision must retain the first binding, never reset it.
-          if (error?.code === "EXPORT_DESTINATION_COLLISION" && options.scope !== "all" && sourceBinding === null) {
-            sourceBinding = await capturePhysicalSourceBinding(exporter, options.codexHome, options.abortSignal, options.onProgress);
+          if (isRetryableDestinationError(error) && binding.physical === null) {
+            const rejectedBase = error.code === "EXPORT_BASE_UNAVAILABLE";
+            binding.awaitingFirstSelection = rejectedBase && binding.selected === null;
+            if (options.scope !== "all") {
+              // A base replaced after the picker cannot establish a full retry proof without reading sources.
+              if (rejectedBase) throw unverifiableSources();
+              binding.physical = await capturePhysicalSourceBinding(exporter, options.codexHome, options.abortSignal, options.onProgress);
+            }
           }
           writeDiagnostic("core_call_end", { status: error?.code === "EXPORT_CANCELLED" ? "CANCELLED" : "FAILED", error_code: error?.code || "UNKNOWN", duration_ms: roundDiagnosticMs(performance.now() - coreCallStartedAt) });
           throw error;
@@ -563,8 +571,9 @@ function createExtensionAdapter(vscode, injected = {}) {
         showExportNotification(() => vscode.window.showInformationMessage("Export cancelled."));
         return undefined;
       }
-      if (error?.code === "EXPORT_DESTINATION_COLLISION") {
-        await showDestinationCollision(context, exporter, selection, sourceBinding);
+      if (isRetryableDestinationError(error)) {
+        await showDestinationCollision(context, selection, error,
+          next => executeExport(context, exporter, { ...selection, outputDirectory: next }, binding));
         return undefined;
       }
       const message = safeErrorMessage(error);
@@ -574,26 +583,33 @@ function createExtensionAdapter(vscode, injected = {}) {
     }
   }
 
-  async function showDestinationCollision(context, exporter, selection, sourceBinding) {
-    const collisionTarget = await inspectOpenTarget(selection.outputDirectory, "directory").catch(() => null);
-    const message = "Export abgebrochen: Im Zielordner sind bereits Exportdateien mit abweichendem Inhalt vorhanden. Es wurde nichts überschrieben. Wählen Sie einen anderen, leeren Ordner für diesen Export.";
-    outputChannel.appendLine(`EXPORT_DESTINATION_COLLISION: ${message}`);
+  function isRetryableDestinationError(error) {
+    return error?.code === "EXPORT_DESTINATION_COLLISION" || error?.code === "EXPORT_BASE_UNAVAILABLE";
+  }
+
+  async function showDestinationCollision(context, selection, error, retry) {
+    const inspected = await inspectOpenTarget(error.outputDirectory || selection.outputDirectory, "directory").catch(() => null);
+    const collisionTarget = error.outputIdentity && error.outputIdentity !== inspected?.identity ? null : inspected;
+    const message = error.code === "EXPORT_BASE_UNAVAILABLE"
+      ? "An export folder cannot be created at the selected base path. Choose another base folder."
+      : "A file conflict stopped the export. Choose a base folder to start again in a new export subfolder.";
+    outputChannel.appendLine(error.code + ": " + message);
     showExportNotification(
-      () => vscode.window.showErrorMessage(message, "Anderen Ordner wählen…", "Ordner öffnen"),
+      () => vscode.window.showErrorMessage(message, "Choose Another Folder…", ...(collisionTarget ? ["Open Folder"] : [])),
       async (action) => {
         ensureDesktopLocalExtensionHost();
-        if (action === "Ordner öffnen") {
+        if (action === "Open Folder") {
           try {
             // The collided folder may be incomplete; opening it is for inspection.
             // Revalidate its captured identity without treating it as a success.
             const verified = await verifyOpenTarget(collisionTarget);
             await openFile(verified.path);
           } catch {
-            vscode.window.showWarningMessage("Der Zielordner kann nicht geöffnet werden, weil er nicht mehr sicher überprüfbar ist.");
+            vscode.window.showWarningMessage("The export folder could not be opened because its identity could no longer be verified.");
           }
         }
-        if (action !== "Anderen Ordner wählen…") return;
-        const selected = await vscode.window.showOpenDialog({ canSelectFiles: false, canSelectFolders: true, canSelectMany: false, openLabel: "Use Export Folder", title: "Choose another Codex export output folder" });
+        if (action !== "Choose Another Folder…") return;
+        const selected = await vscode.window.showOpenDialog({ canSelectFiles: false, canSelectFolders: true, canSelectMany: false, openLabel: "Use Base Folder", title: "Choose another base folder for a new Codex export subfolder" });
         if (!selected?.length) return;
         if (selected[0].scheme !== "file") {
           vscode.window.showWarningMessage("Choose an absolute local export folder.");
@@ -601,8 +617,7 @@ function createExtensionAdapter(vscode, injected = {}) {
         }
         const outputDirectory = validateAbsoluteOutputDirectory(selected[0].fsPath);
         if (!outputDirectory) return;
-        await runRegisteredCommand(COMMANDS.exportMenu, () => withExclusiveExport(() =>
-          executeExport(context, exporter, { ...selection, outputDirectory }, sourceBinding, true)));
+        await runRegisteredCommand(COMMANDS.exportMenu, () => withExclusiveExport(() => retry(outputDirectory)));
       },
     );
   }
@@ -630,11 +645,19 @@ function createExtensionAdapter(vscode, injected = {}) {
     if (vscode.env.uiKind && vscode.env.uiKind !== vscode.UIKind.Desktop) throw new Error("vscode.dev and github.dev are not supported by this MVP.");
   }
 
+  async function baseIsFile(base) {
+    const stat = await deps.fsp.stat(base).catch(error => {
+      if (error.code !== "ENOENT") throw error;
+      return null;
+    });
+    return Boolean(stat && !stat.isDirectory());
+  }
+
   async function resolveOutputDirectory() {
     const configValue = getUserOnlyConfigValue("outputDirectory", "");
     if (configValue) return validateAbsoluteOutputDirectory(configValue);
     // Last-success records serve open actions only; picker targets are per-run.
-    const selected = await vscode.window.showOpenDialog({ canSelectFiles: false, canSelectFolders: true, canSelectMany: false, openLabel: "Use Export Folder", title: "Choose Codex export output folder" });
+    const selected = await vscode.window.showOpenDialog({ canSelectFiles: false, canSelectFolders: true, canSelectMany: false, openLabel: "Use Base Folder", title: "Choose a base folder for a new Codex export subfolder" });
     if (selected?.length && selected[0]?.scheme !== "file") {
       vscode.window.showWarningMessage("Choose an absolute local export folder (file URI).");
       return null;
@@ -911,7 +934,8 @@ function displayRecordedPath(value) {
   // the exact inventory value used by the core for selection.
   return [...value].map(character => {
     const code = character.codePointAt(0);
-    return code < 32 || code === 127 ? `\\u${code.toString(16).padStart(4, "0")}` : character;
+    const directionControl = (code >= 0x202a && code <= 0x202e) || (code >= 0x2066 && code <= 0x2069);
+    return code < 32 || (code >= 127 && code <= 159) || code === 0x2028 || code === 0x2029 || directionControl ? `\\u${code.toString(16).padStart(4, "0")}` : character;
   }).join("");
 }
 
@@ -941,7 +965,8 @@ function createAdapterError(code, message) {
 }
 
 function sameProjectInventory(current, expected) {
-  return current.sessionCount === expected.sessionCount
+  return current.sourceFingerprint === expected.sourceFingerprint
+    && current.sessionCount === expected.sessionCount
     && current.sourceBytes === expected.sourceBytes
     && current.firstSessionAt === expected.firstSessionAt
     && current.lastSessionAt === expected.lastSessionAt
@@ -1002,7 +1027,7 @@ function openPathKey(value) {
 
 function isOpenPathInside(candidate, root) {
   const relative = path.relative(root, candidate);
-  return relative === "" || (!relative.startsWith("..") && !path.isAbsolute(relative));
+  return relative === "" || (relative !== ".." && !relative.startsWith(".." + path.sep) && !path.isAbsolute(relative));
 }
 
 function safeErrorMessage(error) {
