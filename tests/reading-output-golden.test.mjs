@@ -307,8 +307,10 @@ test("Guardian grouping and empty reading notices follow origin and rendered con
       const [main, guardian = ""] = html.split('<details id="guardian-reviews">');
       assert.equal(Boolean(guardian), grouped.size > 0, "unevaluated snapshots stay in the main list");
       if (grouped.size) {
-        const summary = guardian.match(/<summary>([\s\S]*?)<\/summary>/)?.[1].replace(/<[^>]*>/g, "").replace(/\s+/g, " ").trim();
-        assert.equal(summary, "Guardian reviews without readable content " + grouped.size);
+        const summary = guardian.trimStart().match(/^<summary>[\s\S]*?<\/summary>/)?.[0];
+        assert.ok(summary, "the Guardian section must begin with its summary");
+        const expected = '<summary>Guardian reviews without readable content <span class="summary-count">' + grouped.size + '</span></summary>';
+        assert.deepEqual(xml2js(summary), xml2js(expected));
       }
       assert.equal(manifest.sessions.length, fixtures.length);
       assert.equal(html.split("<tr data-search=").length - 1, fixtures.length);
