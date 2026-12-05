@@ -11,11 +11,15 @@ node .\bin\export-claude-code-chats.mjs --project C:\path\to\project --out C:\cc
 
 Claude Code writes one JSONL transcript per session to `<claude home>/projects/<encoded working directory>/<session id>.jsonl`; the home is `CLAUDE_CONFIG_DIR` or `~/.claude`. Claude Code documents this entry format as internal and changing between versions, and deletes transcripts after `cleanupPeriodDays` (default 30 days). The mapping below therefore covers only fields observed in recorded transcripts. `manifest.json` records the Claude Code versions seen in each session.
 
-Only regular files named `<uuid>.jsonl` are exported. Set-aside transcripts (`*.orphaned-*.jsonl`) and links are listed as skipped sources. A `--project` export lists only skipped files in storage folders whose sessions all belong to that project; it counts the others in `skipped_sources_outside_selection` without naming them. An `--all` export lists every skipped file. Subagent transcripts (`<session>/subagents/`) and spilled tool outputs (`<session>/tool-results/`) are counted and named in the reading view, but not exported.
+Only regular files named `<uuid>.jsonl` are exported. Set-aside transcripts (`*.orphaned-*.jsonl`) and links are listed as skipped sources. A `--project` export lists only skipped files in storage folders whose sessions all belong to that project; it counts the others in `skipped_sources_outside_selection` without naming them. An `--all` export lists every skipped file. Subagent transcripts (`<session>/subagents/`) and spilled tool outputs (`<session>/tool-results/`) are counted and named in the reading view, but not exported. A companion folder that is a link, junction or alias is not followed: its count is `null` and `companion_paths_not_inspected` names it by its place in the projects folder.
 
 ## Project selection
 
 `--project` takes a recorded working directory as `--list` prints it, or a local path. Recorded paths are compared lexically and the same way on every operating system: a path that starts with `/` is a POSIX path and keeps its case, so `/work/App` and `/work/app` are two projects. Other absolute paths follow the Windows rules, so `C:\Work\App`, `c:/work/app/` and `\\?\C:\Work\App` are one project. The filesystem is never consulted.
+
+Before any transcript is read, the export checks the profile (`complete` or `readable`) and the output folder, including its separation from the source and the hard-link probe. A `--project` export then reads each transcript only up to its first recorded working directory and reads the selected sessions completely.
+
+The inventory keeps at most 1,024 distinct metadata values (session IDs, working directories, Claude Code versions, models) and 256 KiB of them per session, and 32 MiB for all sessions together. A larger inventory stops the export with `SESSION_METADATA_LIMIT` or `INVENTORY_METADATA_LIMIT`; nothing is shortened.
 
 ## Reading view mapping
 
@@ -36,7 +40,7 @@ Nothing is dropped silently. Each reading view states how many thinking blocks, 
 
 ## Archive
 
-The archive follows [archive format version 1](archive-format-v1.md) with `session_source: "claude-code"`. Raw JSONL is a verified byte-identical snapshot. Markdown, HTML, DOCX and PDF are derived reading views, and token-shaped secrets are masked there by default. Session IDs are only unique per transcript file: when two selected transcripts share one, the archive keys them `<id>~1`, `<id>~2` and keeps `source_session_id`, `source_file_name` and `project_storage_dir`.
+The archive follows [archive format version 1](archive-format-v1.md) with `session_source: "claude-code"`. Raw JSONL is a verified byte-identical snapshot. Markdown, HTML, DOCX and PDF are derived reading views, and token-shaped secrets are masked there by default. Session IDs are only unique per transcript file: when two selected transcripts share one, the archive keys them `<id>~1`, `<id>~2`, skipping any key another transcript records as its ID, and keeps `source_session_id`, `source_file_name` and `project_storage_dir`.
 
 ## Not yet covered
 

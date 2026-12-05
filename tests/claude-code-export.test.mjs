@@ -1,16 +1,17 @@
 import assert from "node:assert/strict";
 import { execFile } from "node:child_process";
 import { createHash } from "node:crypto";
+import fsSync from "node:fs";
 import fs from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { Writable } from "node:stream";
 import { finished } from "node:stream/promises";
-import test from "node:test";
+import test, { mock } from "node:test";
 import { promisify } from "node:util";
 
-import { MAX_MESSAGE_TEXT_BYTES, exportClaudeCodeArchive, guardStreamErrors, listClaudeCodeProjects, renderSessionMessages, scanSessionForReading, writeChunk } from "../lib/claude-code-export.mjs";
-import { claudeProjectIdentity, compareTimestamps, discoverClaudeCodeSessions, projectClaudeCodeRecord, readClaudeCodeSessionMeta, splitRuntimeContext } from "../lib/claude-code-source.mjs";
+import { MAX_INVENTORY_METADATA_BYTES, MAX_MESSAGE_TEXT_BYTES, assignArchiveKeys, exportClaudeCodeArchive, guardStreamErrors, listClaudeCodeProjects, renderSessionMessages, scanSessionForReading, writeChunk } from "../lib/claude-code-export.mjs";
+import { SESSION_METADATA_LIMITS, claudeProjectIdentity, compareTimestamps, discoverClaudeCodeSessions, projectClaudeCodeRecord, readClaudeCodeSessionMeta, splitRuntimeContext } from "../lib/claude-code-source.mjs";
 import {
   ALPHA_CWD,
   CLAUDE_CODE_VERSION,
@@ -656,6 +657,303 @@ test("timestamps are compared with every supported fractional digit", async () =
     const meta = await readClaudeCodeSessionMeta(discovered);
     assert.equal(meta.timestamp, "2026-12-04T08:59:59.000999-00:00");
     assert.equal(meta.latestTimestamp, "2026-12-04T09:00:00.000900Z", "the first of two equal instants keeps its original form");
+  } finally {
+    await fs.rm(root, { recursive: true, force: true });
+  }
+});
+
+// Records every read of a file below root: fs.createReadStream (transcript
+// streams and hashing), fs/promises open in read mode and readFile. The
+// returned streams keep their bytesRead for later inspection.
+async function withSourceReads(root, action) {
+  const canonical = normalizeForCompare(root);
+  const inside = (file) => typeof file === "string" && normalizeForCompare(path.resolve(file)).startsWith(`${canonical}${path.sep}`);
+  const reads = [];
+  const originalStream = fsSync.createReadStream;
+  const originalOpen = fs.open;
+  const originalReadFile = fs.readFile;
+  const streamSpy = mock.method(fsSync, "createReadStream", function (file, ...rest) {
+    const stream = originalStream.call(this, file, ...rest);
+    if (inside(file)) reads.push({ file: path.resolve(file), stream });
+    return stream;
+  });
+  const openSpy = mock.method(fs, "open", function (file, flags = "r", ...rest) {
+    if (inside(file) && String(flags).startsWith("r")) reads.push({ file: path.resolve(file) });
+    return originalOpen.call(this, file, flags, ...rest);
+  });
+  const readFileSpy = mock.method(fs, "readFile", function (file, ...rest) {
+    if (inside(file)) reads.push({ file: path.resolve(file) });
+    return originalReadFile.call(this, file, ...rest);
+  });
+  try {
+    return { result: await action().then((value) => ({ value }), (error) => ({ error })), reads };
+  } finally {
+    streamSpy.mock.restore();
+    openSpy.mock.restore();
+    readFileSpy.mock.restore();
+  }
+}
+
+function normalizeForCompare(value) {
+  return process.platform === "win32" ? value.toLowerCase() : value;
+}
+
+test("only the complete and readable profiles are accepted, before any source read", async () => {
+  const root = await tempRoot("claude-profiles-");
+  try {
+    const home = path.join(root, "home");
+    await writeClaudeCodeFixture(home);
+    const sources = (await discoverClaudeCodeSessions(home)).sessions.map((entry) => entry.file);
+    const before = await hashSources(sources);
+    for (const exportProfile of ["constructor", "toString", "__proto__", "hasOwnProperty", "unknown", "", 1, null]) {
+      const out = path.join(root, `invalid-${String(exportProfile) || "empty"}`);
+      const { result, reads } = await withSourceReads(path.join(home, "projects"), () => exportClaudeCodeArchive({ claudeHome: home, outputDirectory: out, scope: "all", exportProfile }));
+      assert.equal(result.error?.code, "INVALID_EXPORT_PROFILE", `${String(exportProfile)} is rejected`);
+      assert.deepEqual(reads, [], `${String(exportProfile)}: no transcript is read`);
+      await assert.rejects(fs.access(out), `${String(exportProfile)}: no output is created`);
+    }
+    // Controls: both profiles with their Raw semantics; no option means complete.
+    const defaulted = await exportClaudeCodeArchive({ claudeHome: home, outputDirectory: path.join(root, "default"), scope: "all" });
+    assert.equal(defaulted.exportProfile, "complete");
+    const complete = await exportClaudeCodeArchive({ claudeHome: home, outputDirectory: path.join(root, "complete"), scope: "all", exportProfile: "complete" });
+    for (const row of complete.rows) {
+      const source = sources.find((file) => path.basename(file) === row.source_file_name && path.basename(path.dirname(file)) === row.project_storage_dir);
+      assert.deepEqual(await fs.readFile(path.join(root, "complete", row.raw_export_file)), await fs.readFile(source));
+    }
+    const readable = await exportClaudeCodeArchive({ claudeHome: home, outputDirectory: path.join(root, "readable"), scope: "all", exportProfile: "readable" });
+    assert.ok(readable.rows.every((row) => row.raw_export_file === "" && row.raw_copy_status === "NOT_INCLUDED"));
+    await assert.rejects(fs.access(path.join(root, "readable", "raw")));
+    assert.deepEqual(await hashSources(sources), before);
+  } finally {
+    await fs.rm(root, { recursive: true, force: true });
+  }
+});
+
+test("the output folder is checked before any transcript content is read", async () => {
+  const root = await tempRoot("claude-preflight-");
+  try {
+    const home = path.join(root, "home");
+    await writeClaudeCodeFixture(home);
+    const projects = path.join(home, "projects");
+    const sources = (await discoverClaudeCodeSessions(home)).sessions.map((entry) => entry.file);
+    const before = await hashSources(sources);
+    const existingFile = path.join(root, "existing.txt");
+    await fs.writeFile(existingFile, "synthetic existing file\n");
+    const realTarget = path.join(root, "real-target");
+    await fs.mkdir(realTarget);
+    const aliasRoot = path.join(root, "alias");
+    await fs.symlink(realTarget, aliasRoot, "junction");
+    const invalid = [
+      ["an existing file", existingFile],
+      ["a folder behind a link or junction", path.join(aliasRoot, "out")],
+      ["a folder inside the source", path.join(projects, "out")],
+      ["a folder above the source", home],
+    ];
+    for (const [name, outputDirectory] of invalid) {
+      const { result, reads } = await withSourceReads(projects, () => exportClaudeCodeArchive({ claudeHome: home, outputDirectory, scope: "project", project: ALPHA_CWD }));
+      assert.ok(result.error, `${name} is rejected`);
+      assert.deepEqual(reads.map((read) => path.basename(read.file)), [], `${name}: no transcript is read`);
+    }
+    assert.equal(await fs.readFile(existingFile, "utf8"), "synthetic existing file\n", "the existing target file is unchanged");
+    assert.deepEqual(await fs.readdir(realTarget), [], "nothing is created behind the link");
+    await assert.rejects(fs.access(path.join(projects, "out")));
+    assert.deepEqual(await hashSources(sources), before);
+
+    // A project that matches nothing leaves no created folder behind.
+    const none = path.join(root, "none");
+    await assert.rejects(exportClaudeCodeArchive({ claudeHome: home, outputDirectory: none, scope: "project", project: "/work/unknown" }), { code: "NO_PROJECT_MATCH" });
+    await assert.rejects(fs.access(none));
+
+    // Control: a valid folder. The other project's transcript is read only up
+    // to its first recorded working directory, the selected ones completely.
+    const beta = sources.find((file) => path.basename(path.dirname(file)) === "-work-beta");
+    await fs.appendFile(beta, `${JSON.stringify({ type: "user", uuid: "padding", sessionId: "padding", message: { role: "user", content: "p".repeat(512 * 1024) } })}\n`);
+    const betaSize = (await fs.stat(beta)).size;
+    const { result, reads } = await withSourceReads(projects, () => exportClaudeCodeArchive({ claudeHome: home, outputDirectory: path.join(root, "valid"), scope: "project", project: ALPHA_CWD }));
+    assert.ifError(result.error);
+    assert.equal(result.value.exportedSessionCount, 2);
+    const betaBytes = reads.filter((read) => normalizeForCompare(read.file) === normalizeForCompare(beta) && read.stream).reduce((sum, read) => sum + read.stream.bytesRead, 0);
+    assert.ok(betaBytes > 0 && betaBytes < betaSize / 2, `the other project is only routed (${betaBytes} of ${betaSize} bytes)`);
+    assert.ok(reads.some((read) => path.basename(path.dirname(read.file)) === "-work-alpha"), "the selected sessions are read");
+  } finally {
+    await fs.rm(root, { recursive: true, force: true });
+  }
+});
+
+test("companion folders behind links or junctions are reported, not counted", async () => {
+  const root = await tempRoot("claude-companions-");
+  try {
+    const home = path.join(root, "home");
+    const projects = path.join(home, "projects");
+    const foreign = path.join(root, "foreign");
+    const foreignFiles = async (count) => {
+      await fs.mkdir(path.join(foreign, "subagents"), { recursive: true });
+      await fs.mkdir(path.join(foreign, "tool-results"), { recursive: true });
+      for (let index = 0; index < count; index += 1) {
+        await fs.writeFile(path.join(foreign, `agent-${index}.jsonl`), "{}\n");
+        await fs.writeFile(path.join(foreign, "subagents", `agent-${index}.jsonl`), "{}\n");
+        await fs.writeFile(path.join(foreign, "tool-results", `result-${index}.txt`), "x\n");
+      }
+    };
+    await foreignFiles(3);
+    const ids = {
+      control: "f1111111-1111-4111-8111-111111111111",
+      rootLink: "f2222222-2222-4222-8222-222222222222",
+      subagentsLink: "f3333333-3333-4333-8333-333333333333",
+      toolResultsLink: "f4444444-4444-4444-8444-444444444444",
+    };
+    const folder = path.join(projects, "-work-alpha");
+    for (const id of Object.values(ids)) await writeJsonl(path.join(folder, `${id}.jsonl`), minimalSession(id, ALPHA_CWD));
+    // Control: regular companion folders are counted.
+    await fs.mkdir(path.join(folder, ids.control, "subagents"), { recursive: true });
+    await fs.mkdir(path.join(folder, ids.control, "tool-results"));
+    await fs.writeFile(path.join(folder, ids.control, "subagents", "agent-a.jsonl"), "{}\n");
+    await fs.writeFile(path.join(folder, ids.control, "subagents", "agent-b.jsonl"), "{}\n");
+    await fs.writeFile(path.join(folder, ids.control, "tool-results", "r.txt"), "x\n");
+    // The companion root, its subagents folder and its tool-results folder as junctions.
+    await fs.symlink(foreign, path.join(folder, ids.rootLink), "junction");
+    await fs.mkdir(path.join(folder, ids.subagentsLink));
+    await fs.symlink(path.join(foreign, "subagents"), path.join(folder, ids.subagentsLink, "subagents"), "junction");
+    await fs.mkdir(path.join(folder, ids.toolResultsLink));
+    await fs.symlink(path.join(foreign, "tool-results"), path.join(folder, ids.toolResultsLink, "tool-results"), "junction");
+
+    const expected = {
+      [ids.control]: [2, 1, []],
+      [ids.rootLink]: [null, null, [{ path: `-work-alpha/${ids.rootLink}`, reason: "LINK" }]],
+      [ids.subagentsLink]: [null, 0, [{ path: `-work-alpha/${ids.subagentsLink}/subagents`, reason: "LINK" }]],
+      [ids.toolResultsLink]: [0, null, [{ path: `-work-alpha/${ids.toolResultsLink}/tool-results`, reason: "LINK" }]],
+    };
+    const check = async (out) => {
+      const result = await exportClaudeCodeArchive({ claudeHome: home, outputDirectory: path.join(root, out), scope: "all" });
+      const manifestText = await fs.readFile(result.manifestPath, "utf8");
+      assert.ok(!manifestText.includes("foreign"), "no link target is named");
+      for (const row of JSON.parse(manifestText).sessions) {
+        assert.deepEqual([row.subagent_transcripts_not_included, row.spilled_tool_results_not_included, row.companion_paths_not_inspected], expected[row.source_session_id], row.source_session_id);
+        const markdown = decodeEntities(await fs.readFile(path.join(root, out, row.markdown_file), "utf8"));
+        assert.equal(/were not inspected because they are links/.test(markdown), row.source_session_id !== ids.control);
+        assert.ok(!markdown.includes("foreign"));
+      }
+    };
+    await check("first");
+    // Changing the foreign folders does not produce counted values.
+    await foreignFiles(7);
+    await check("second");
+
+    // A directory symbolic link is treated like a junction where the system allows creating one.
+    try {
+      await fs.rm(path.join(folder, ids.rootLink));
+      await fs.symlink(foreign, path.join(folder, ids.rootLink), "dir");
+      const [session] = (await discoverClaudeCodeSessions(home)).sessions.filter((entry) => entry.fileSessionId === ids.rootLink);
+      assert.deepEqual([session.subagentTranscripts, session.spilledToolResults, session.companionPathsNotInspected], expected[ids.rootLink]);
+    } catch (error) {
+      if (error?.code !== "EPERM") throw error;
+    }
+  } finally {
+    await fs.rm(root, { recursive: true, force: true });
+  }
+});
+
+test("inventory metadata stays within a per-session and an overall budget", async () => {
+  assert.deepEqual(SESSION_METADATA_LIMITS, { maxDistinctValues: 1024, maxBytes: 256 * 1024 });
+  assert.equal(MAX_INVENTORY_METADATA_BYTES, 32 * 1024 * 1024);
+  const root = await tempRoot("claude-metadata-");
+  try {
+    const home = path.join(root, "home");
+    const folder = path.join(home, "projects", "-work-alpha");
+    const record = (id, extra = {}) => ({ type: "user", uuid: `u-${extra.version || "x"}`, parentUuid: null, sessionId: id, cwd: ALPHA_CWD, timestamp: "2026-12-04T09:00:00.000Z", message: { role: "user", content: "x" }, ...extra });
+    const meta = async (id, records, limits) => {
+      const file = path.join(folder, `${id}.jsonl`);
+      await writeJsonl(file, records);
+      const discovered = (await discoverClaudeCodeSessions(home)).sessions.find((entry) => entry.fileSessionId === id);
+      return readClaudeCodeSessionMeta(discovered, { limits });
+    };
+
+    // Control: thousands of repeated identical values cost one value each.
+    const repeated = "a1111111-1111-4111-8111-111111111111";
+    const same = await meta(repeated, Array.from({ length: 5000 }, () => record(repeated, { version: "2.1.0" })));
+    assert.deepEqual([same.sessionIds, same.cwds, same.versions], [[repeated], [ALPHA_CWD], ["2.1.0"]]);
+    assert.equal(same.metadataBytes, Buffer.byteLength(repeated) + Buffer.byteLength(ALPHA_CWD) + Buffer.byteLength("2.1.0"));
+    await fs.rm(path.join(folder, `${repeated}.jsonl`));
+
+    // Many distinct values: the session ID and cwd plus 1022 versions fit 1024 values; one more does not.
+    const many = "a2222222-2222-4222-8222-222222222222";
+    const versions = (count) => Array.from({ length: count }, (_, index) => record(many, { version: `v${index}` }));
+    assert.equal((await meta(many, versions(1022))).versions.length, 1022);
+    await assert.rejects(meta(many, versions(1023)), { code: "SESSION_METADATA_LIMIT" });
+
+    // Byte limit with UTF-8 multibyte values: bytes count, not characters.
+    const bytesId = "a3333333-3333-4333-8333-333333333333";
+    const wide = "版本-äöü-🙂";
+    const total = Buffer.byteLength(bytesId) + Buffer.byteLength(ALPHA_CWD) + Buffer.byteLength(wide);
+    assert.ok(total > bytesId.length + ALPHA_CWD.length + wide.length);
+    assert.equal((await meta(bytesId, [record(bytesId, { version: wide })], { maxBytes: total })).metadataBytes, total);
+    await assert.rejects(meta(bytesId, [record(bytesId, { version: wide })], { maxBytes: total - 1 }), { code: "SESSION_METADATA_LIMIT" });
+    await assert.rejects(meta(bytesId, [record(bytesId, { version: wide })], { maxBytes: SESSION_METADATA_LIMITS.maxBytes + 1 }), RangeError);
+
+    // Regular error path: the export stops, sources stay unchanged, no output remains.
+    await fs.rm(path.join(folder, `${bytesId}.jsonl`));
+    await writeJsonl(path.join(folder, `${many}.jsonl`), versions(1100));
+    const sources = (await discoverClaudeCodeSessions(home)).sessions.map((entry) => entry.file);
+    const before = await hashSources(sources);
+    const out = path.join(root, "out");
+    await assert.rejects(exportClaudeCodeArchive({ claudeHome: home, outputDirectory: out, scope: "all" }), { code: "SESSION_METADATA_LIMIT" });
+    await assert.rejects(exportClaudeCodeArchive({ claudeHome: home, outputDirectory: out, scope: "project", project: ALPHA_CWD }), { code: "SESSION_METADATA_LIMIT" });
+    await assert.rejects(listClaudeCodeProjects({ claudeHome: home }), { code: "SESSION_METADATA_LIMIT" });
+    await assert.rejects(fs.access(out));
+    assert.deepEqual(await hashSources(sources), before);
+
+    // The overall budget across sessions, at its boundary.
+    await writeJsonl(path.join(folder, `${many}.jsonl`), versions(3));
+    const second = "a4444444-4444-4444-8444-444444444444";
+    await writeJsonl(path.join(folder, `${second}.jsonl`), [record(second, { version: "v0" })]);
+    const inventoryBytes = Buffer.byteLength(many) + Buffer.byteLength(second) + 2 * Buffer.byteLength(ALPHA_CWD) + Buffer.byteLength("v0v1v2") + Buffer.byteLength("v0");
+    await assert.rejects(exportClaudeCodeArchive({ claudeHome: home, outputDirectory: out, scope: "all", metadataLimits: { maxInventoryBytes: inventoryBytes - 1 } }), { code: "INVENTORY_METADATA_LIMIT" });
+    await assert.rejects(fs.access(out));
+    const fits = await exportClaudeCodeArchive({ claudeHome: home, outputDirectory: out, scope: "all", metadataLimits: { maxInventoryBytes: inventoryBytes } });
+    assert.equal(fits.exportedSessionCount, 2);
+    assert.deepEqual(fits.rows.find((row) => row.source_session_id === many).claude_code_versions, ["v0", "v1", "v2"]);
+  } finally {
+    await fs.rm(root, { recursive: true, force: true });
+  }
+});
+
+test("archive keys are unique even when a recorded ID looks like a derived key", async () => {
+  assert.deepEqual(assignArchiveKeys(["r", "r", "r~1"]), ["r~2", "r~3", "r~1"]);
+  assert.deepEqual(assignArchiveKeys(["r", "r~1", "r", "r~2", "r~4"]), ["r~3", "r~1", "r~5", "r~2", "r~4"]);
+  assert.deepEqual(assignArchiveKeys(["a", "b", "c"]), ["a", "b", "c"], "unique IDs keep their own key");
+  assert.deepEqual(assignArchiveKeys(["a", "a"]), ["a~1", "a~2"], "the usual suffixes stay");
+
+  const root = await tempRoot("claude-keys-");
+  try {
+    const home = path.join(root, "home");
+    const id = "c9999999-9999-4999-8999-999999999999";
+    const other = "c8888888-8888-4888-8888-888888888888";
+    const withImage = (recordedId) => [
+      { type: "user", uuid: `${recordedId}-u`, parentUuid: null, sessionId: recordedId, cwd: ALPHA_CWD, timestamp: "2026-12-04T09:00:00.000Z", message: { role: "user", content: [{ type: "text", text: "Image." }, { type: "image", source: { type: "base64", media_type: "image/png", data: USER_PNG_BASE64 } }] } },
+    ];
+    // Two copies of one session and a third transcript whose records name "<id>~1".
+    await writeJsonl(path.join(home, "projects", "-work-alpha", `${id}.jsonl`), withImage(id));
+    await writeJsonl(path.join(home, "projects", "-work-copy", `${id}.jsonl`), withImage(id));
+    await writeJsonl(path.join(home, "projects", "-work-alpha", `${other}.jsonl`), withImage(`${id}~1`));
+    const sources = (await discoverClaudeCodeSessions(home)).sessions.map((entry) => entry.file);
+    const before = await hashSources(sources);
+    const out = path.join(root, "out");
+    const result = await exportClaudeCodeArchive({ claudeHome: home, outputDirectory: out, scope: "all" });
+    assert.deepEqual(await hashSources(sources), before);
+    const manifest = JSON.parse(await fs.readFile(result.manifestPath, "utf8"));
+    assert.equal(manifest.sessions.length, 3, "no session is merged");
+    const keys = manifest.sessions.map((row) => row.session_id);
+    assert.equal(new Set(keys).size, 3, `keys are unique: ${keys.join(", ")}`);
+    assert.deepEqual(manifest.sessions.map((row) => row.source_session_id).sort(), [id, id, `${id}~1`].sort(), "recorded IDs are kept");
+    assert.equal(manifest.sessions.find((row) => row.source_file_name === `${other}.jsonl`).session_id, `${id}~1`);
+    assert.equal(new Set(manifest.sessions.map((row) => row.raw_export_file)).size, 3);
+    for (const row of manifest.sessions) {
+      const source = sources.find((file) => path.basename(file) === row.source_file_name && path.basename(path.dirname(file)) === row.project_storage_dir);
+      assert.deepEqual(await fs.readFile(path.join(out, row.raw_export_file)), await fs.readFile(source));
+    }
+    const assets = JSON.parse(await fs.readFile(path.join(out, "assets", "manifest.json"), "utf8"));
+    const useKeys = assets.assets.flatMap((asset) => asset.uses.map((use) => use.session_id));
+    assert.deepEqual(useKeys.sort(), [...keys].sort(), "each asset use names exactly one session");
   } finally {
     await fs.rm(root, { recursive: true, force: true });
   }
