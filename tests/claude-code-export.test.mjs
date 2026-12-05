@@ -9,7 +9,7 @@ import { finished } from "node:stream/promises";
 import test from "node:test";
 import { promisify } from "node:util";
 
-import { exportClaudeCodeArchive, listClaudeCodeProjects, renderSessionEntries, scanSessionForReading, writeChunk } from "../lib/claude-code-export.mjs";
+import { exportClaudeCodeArchive, guardStreamErrors, listClaudeCodeProjects, renderSessionMessages, scanSessionForReading, writeChunk } from "../lib/claude-code-export.mjs";
 import { discoverClaudeCodeSessions, projectClaudeCodeRecord, readClaudeCodeSessionMeta, splitRuntimeContext } from "../lib/claude-code-source.mjs";
 import {
   ALPHA_CWD,
@@ -321,13 +321,13 @@ test("large sessions stream with bounded retention and honour write back-pressur
     assert.deepEqual(scan.entryCounts, { ASSISTANT: recordCount });
     assert.ok(JSON.stringify(scan).length < 1024, "the scan result holds no message text");
 
-    // Pass 2 hands over one entry at a time and waits for the consumer.
+    // Pass 2 hands over one message at a time and waits for the consumer.
     let active = 0;
     let delivered = 0;
-    await renderSessionEntries(file, { includeTools: false }, async (entry) => {
+    await renderSessionMessages(file, { includeTools: false }, async (message) => {
       active += 1;
-      assert.equal(active, 1, "entries are not delivered ahead of the consumer");
-      assert.ok(entry.text.startsWith(`${delivered}:`));
+      assert.equal(active, 1, "messages are not delivered ahead of the consumer");
+      assert.ok(message.text.startsWith(`${delivered}:`));
       await new Promise((resolve) => setImmediate(resolve));
       delivered += 1;
       active -= 1;
@@ -353,6 +353,69 @@ test("large sessions stream with bounded retention and honour write back-pressur
   } finally {
     await fs.rm(root, { recursive: true, force: true });
   }
+});
+
+test("fragments of one assistant message are normalized and masked as one message", async () => {
+  const root = await tempRoot("claude-fragments-");
+  try {
+    const home = path.join(root, "home");
+    const token = "Q".repeat(45);
+    const codeStart = "Example:\n\n```python\nx = 1";
+    const codeEnd = 'print("a — b")\n```';
+    const record = (sessionId, uuid, type, messageId, text) => type === "user"
+      ? { type, uuid, parentUuid: null, sessionId, cwd: ALPHA_CWD, timestamp: "2026-12-04T09:00:00.000Z", message: { role: "user", content: text } }
+      : { type, uuid, parentUuid: null, sessionId, cwd: ALPHA_CWD, timestamp: "2026-12-04T09:00:01.000Z", message: { id: messageId, role: "assistant", content: [{ type: "text", text }] } };
+    const split = "a6666666-6666-4666-8666-666666666666";
+    const whole = "a7777777-7777-4777-8777-777777777777";
+    await writeJsonl(path.join(home, "projects", "-work-alpha", `${split}.jsonl`), [
+      record(split, "s0", "user", "", "Show me."),
+      record(split, "s1", "assistant", "msg_code", codeStart),
+      record(split, "s2", "assistant", "msg_code", codeEnd),
+      record(split, "s3", "assistant", "msg_auth", "Authorization: Bearer"),
+      record(split, "s4", "assistant", "msg_auth", token),
+      record(split, "s5", "assistant", "msg_next", "Separate answer."),
+    ]);
+    // Control: the same messages, each stored as one complete record.
+    await writeJsonl(path.join(home, "projects", "-work-alpha", `${whole}.jsonl`), [
+      record(whole, "w0", "user", "", "Show me."),
+      record(whole, "w1", "assistant", "msg_code", `${codeStart}\n\n${codeEnd}`),
+      record(whole, "w3", "assistant", "msg_auth", `Authorization: Bearer\n\n${token}`),
+      record(whole, "w5", "assistant", "msg_next", "Separate answer."),
+    ]);
+    for (const exportProfile of ["complete", "readable"]) {
+      const result = await exportClaudeCodeArchive({ claudeHome: home, outputDirectory: path.join(root, exportProfile), scope: "all", exportProfile });
+      const body = async (sessionId) => {
+        const row = result.rows.find((candidate) => candidate.source_session_id === sessionId);
+        const markdown = await fs.readFile(path.join(root, exportProfile, row.markdown_file), "utf8");
+        return markdown.slice(markdown.indexOf("\n## "));
+      };
+      const splitBody = await body(split);
+      assert.equal(splitBody, await body(whole), `${exportProfile}: split and complete messages render the same`);
+      assert.ok(splitBody.includes('print("a — b")'), `${exportProfile}: code inside a split code block is not normalized`);
+      assert.ok(splitBody.includes("Bearer <REDACTED>") && !splitBody.includes(token), `${exportProfile}: a secret split across fragments is masked`);
+      assert.equal(splitBody.match(/^## Assistant/gm).length, 3, `${exportProfile}: a new message ID still starts a new message`);
+    }
+  } finally {
+    await fs.rm(root, { recursive: true, force: true });
+  }
+});
+
+test("a write error after a small write reaches the caller instead of crashing", async () => {
+  const failingStream = () => new Writable({
+    write(_chunk, _encoding, callback) {
+      setImmediate(() => callback(Object.assign(new Error("synthetic disk full"), { code: "ENOSPC" })));
+    },
+  });
+  // Counterexample: the small write is accepted, the error arrives while the
+  // next record is still being read, and the next write reports it.
+  const small = guardStreamErrors(failingStream());
+  await writeChunk(small, "# Header\n");
+  await new Promise((resolve) => setTimeout(resolve, 20));
+  await assert.rejects(writeChunk(small, "## User\n"), { code: "ENOSPC" });
+  await assert.rejects(finished(small), { code: "ENOSPC" });
+  // Control: a write above the buffer limit waits for drain and gets the error.
+  const large = guardStreamErrors(failingStream());
+  await assert.rejects(writeChunk(large, "x".repeat(64 * 1024)), { code: "ENOSPC" });
 });
 
 test("pilot CLI reports usage errors and exports with JSON output", async () => {
