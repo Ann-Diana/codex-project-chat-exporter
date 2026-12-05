@@ -11,7 +11,11 @@ node .\bin\export-claude-code-chats.mjs --project C:\path\to\project --out C:\cc
 
 Claude Code writes one JSONL transcript per session to `<claude home>/projects/<encoded working directory>/<session id>.jsonl`; the home is `CLAUDE_CONFIG_DIR` or `~/.claude`. Claude Code documents this entry format as internal and changing between versions, and deletes transcripts after `cleanupPeriodDays` (default 30 days). The mapping below therefore covers only fields observed in recorded transcripts. `manifest.json` records the Claude Code versions seen in each session.
 
-Only regular files named `<uuid>.jsonl` are exported. Set-aside transcripts (`*.orphaned-*.jsonl`) and links are listed as skipped sources. Subagent transcripts (`<session>/subagents/`) and spilled tool outputs (`<session>/tool-results/`) are counted and named in the reading view, but not exported.
+Only regular files named `<uuid>.jsonl` are exported. Set-aside transcripts (`*.orphaned-*.jsonl`) and links are listed as skipped sources. A `--project` export lists only skipped files in storage folders whose sessions all belong to that project; it counts the others in `skipped_sources_outside_selection` without naming them. An `--all` export lists every skipped file. Subagent transcripts (`<session>/subagents/`) and spilled tool outputs (`<session>/tool-results/`) are counted and named in the reading view, but not exported.
+
+## Project selection
+
+`--project` takes a recorded working directory as `--list` prints it, or a local path. Recorded paths are compared lexically and the same way on every operating system: a path that starts with `/` is a POSIX path and keeps its case, so `/work/App` and `/work/app` are two projects. Other absolute paths follow the Windows rules, so `C:\Work\App`, `c:/work/app/` and `\\?\C:\Work\App` are one project. The filesystem is never consulted.
 
 ## Reading view mapping
 
@@ -21,14 +25,14 @@ Only regular files named `<uuid>.jsonl` are exported. Set-aside transcripts (`*.
 | Leading `<system-reminder>`, `<task-notification>` and `<local-command-*>` blocks in other `user` records | Probable runtime context (identified by tag only); text typed in that form is labelled the same way |
 | `user` with `isMeta` | Automatic runtime context |
 | `user` with `isCompactSummary`; `system` `compact_boundary` | Compaction summary; Conversation compacted |
-| `user`/`assistant` with `isSidechain` | Subagent input; Subagent response |
-| `assistant` text | Assistant; consecutive records of one message ID are merged |
+| `user`/`assistant` with `isSidechain` | Subagent input; Subagent response; consecutive records of one message ID and agent are merged |
+| `assistant` text | Assistant; consecutive records of one message ID are merged, including whitespace-only parts |
 | Embedded Base64 images in user messages | Deduplicated local assets |
 | `tool_use`, `tool_result` (including their images) | Only with `--include-tools` |
 | `thinking`, `redacted_thinking` | Not shown |
 | Every other record type or content part | Not shown |
 
-Nothing is dropped silently. Each reading view states how many thinking blocks, tool calls, tool results and metadata records it omits, and `manifest.json` lists every omitted kind with its count (`reading_view_omissions`). Tag-only runtime context is counted in `manifest.json` (`runtime_context_identified_by_tag_only`) and named in the reading view. Records appear in file order. Two user prompts with the same parent, which a rewind leaves behind, are reported as branch points. A changed working directory is named in the reading view.
+Nothing is dropped silently. Each reading view states how many thinking blocks, tool calls, tool results and metadata records it omits, and `manifest.json` lists every omitted kind with its count (`reading_view_omissions`). Tag-only runtime context is counted in `manifest.json` (`runtime_context_identified_by_tag_only`) and named in the reading view. Records appear in file order. One merged message may hold at most 32 MiB of text, the same limit the reader applies to one record; a larger message stops the export with `MESSAGE_SIZE_LIMIT` instead of being shortened. Two user prompts with the same parent, which a rewind leaves behind, are reported as branch points. A changed working directory is named in the reading view.
 
 ## Archive
 

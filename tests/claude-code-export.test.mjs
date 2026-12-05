@@ -9,8 +9,8 @@ import { finished } from "node:stream/promises";
 import test from "node:test";
 import { promisify } from "node:util";
 
-import { exportClaudeCodeArchive, guardStreamErrors, listClaudeCodeProjects, renderSessionMessages, scanSessionForReading, writeChunk } from "../lib/claude-code-export.mjs";
-import { discoverClaudeCodeSessions, projectClaudeCodeRecord, readClaudeCodeSessionMeta, splitRuntimeContext } from "../lib/claude-code-source.mjs";
+import { MAX_MESSAGE_TEXT_BYTES, exportClaudeCodeArchive, guardStreamErrors, listClaudeCodeProjects, renderSessionMessages, scanSessionForReading, writeChunk } from "../lib/claude-code-export.mjs";
+import { claudeProjectIdentity, compareTimestamps, discoverClaudeCodeSessions, projectClaudeCodeRecord, readClaudeCodeSessionMeta, splitRuntimeContext } from "../lib/claude-code-source.mjs";
 import {
   ALPHA_CWD,
   CLAUDE_CODE_VERSION,
@@ -416,6 +416,249 @@ test("a write error after a small write reaches the caller instead of crashing",
   // Control: a write above the buffer limit waits for drain and gets the error.
   const large = guardStreamErrors(failingStream());
   await assert.rejects(writeChunk(large, "x".repeat(64 * 1024)), { code: "ENOSPC" });
+});
+
+function minimalSession(sessionId, cwd, text = "Synthetic prompt.") {
+  return [
+    { type: "user", uuid: `${sessionId}-u`, parentUuid: null, sessionId, cwd, timestamp: "2026-12-04T09:00:00.000Z", message: { role: "user", content: text } },
+    { type: "assistant", uuid: `${sessionId}-a`, parentUuid: `${sessionId}-u`, sessionId, cwd, timestamp: "2026-12-04T09:00:01.000Z", message: { id: `msg_${sessionId}`, role: "assistant", content: [{ type: "text", text: "Synthetic answer." }] } },
+  ];
+}
+
+test("recorded project paths are compared by their own path rules, not the host's", () => {
+  // POSIX paths keep their case, also when the export runs on Windows.
+  assert.notEqual(claudeProjectIdentity("/work/Case"), claudeProjectIdentity("/work/case"));
+  assert.equal(claudeProjectIdentity("/work/Case/"), claudeProjectIdentity("/work/Case"));
+  // Control: Windows paths keep their lexical equivalences on every host.
+  for (const variant of ["c:\\work\\win", "C:/Work/Win/", "\\\\?\\C:\\Work\\Win"]) assert.equal(claudeProjectIdentity(variant), claudeProjectIdentity("C:\\Work\\Win"));
+  assert.notEqual(claudeProjectIdentity("C:\\Work\\Win"), claudeProjectIdentity("C:\\Work\\Win-other"));
+  assert.notEqual(claudeProjectIdentity("//server/share/x"), claudeProjectIdentity("\\\\server\\share\\x"), "the POSIX and Windows namespaces stay apart");
+  assert.equal(claudeProjectIdentity("work/Case"), "", "a relative recorded path has no identity");
+});
+
+test("a project export selects one recorded project and carries no paths of others", async () => {
+  const root = await tempRoot("claude-identity-");
+  try {
+    const home = path.join(root, "home");
+    const projects = path.join(home, "projects");
+    const ids = {
+      upper: "b1111111-1111-4111-8111-111111111111",
+      lower: "b2222222-2222-4222-8222-222222222222",
+      sharedUpper: "b3333333-3333-4333-8333-333333333333",
+      sharedLower: "b4444444-4444-4444-8444-444444444444",
+      windows: "b5555555-5555-4555-8555-555555555555",
+    };
+    await writeJsonl(path.join(projects, "-work-Case", `${ids.upper}.jsonl`), minimalSession(ids.upper, "/work/Case"));
+    await writeJsonl(path.join(projects, "-work-Case", `${ids.upper}.orphaned-1.jsonl`), minimalSession(ids.upper, "/work/Case"));
+    await writeJsonl(path.join(projects, "-work-lower", `${ids.lower}.jsonl`), minimalSession(ids.lower, "/work/case", "Other project prompt."));
+    await writeJsonl(path.join(projects, "-work-lower", `${ids.lower}.orphaned-1.jsonl`), minimalSession(ids.lower, "/work/case"));
+    // A storage folder with sessions of both projects cannot attribute its skipped files.
+    await writeJsonl(path.join(projects, "-work-shared", `${ids.sharedUpper}.jsonl`), minimalSession(ids.sharedUpper, "/work/Case"));
+    await writeJsonl(path.join(projects, "-work-shared", `${ids.sharedLower}.jsonl`), minimalSession(ids.sharedLower, "/work/case", "Other project prompt."));
+    await writeJsonl(path.join(projects, "-work-shared", `${ids.sharedLower}.orphaned-1.jsonl`), minimalSession(ids.sharedLower, "/work/case"));
+    await writeJsonl(path.join(projects, "C--Work-Win", `${ids.windows}.jsonl`), minimalSession(ids.windows, "C:\\Work\\Win"));
+    const sources = (await discoverClaudeCodeSessions(home)).sessions.map((entry) => entry.file);
+    const before = await hashSources(sources);
+
+    const out = path.join(root, "upper");
+    const result = await exportClaudeCodeArchive({ claudeHome: home, outputDirectory: out, scope: "project", project: "/work/Case" });
+    assert.deepEqual(await hashSources(sources), before, "source transcripts stay unchanged");
+    const manifestText = await fs.readFile(result.manifestPath, "utf8");
+    const manifest = JSON.parse(manifestText);
+    assert.deepEqual(manifest.sessions.map((row) => row.source_session_id).sort(), [ids.upper, ids.sharedUpper].sort(), "only /work/Case is selected");
+    assert.deepEqual(manifest.sessions.map((row) => row.project), ["/work/Case", "/work/Case"]);
+    assert.equal(new Set(manifest.sessions.map((row) => row.project_dir)).size, 1, "one project folder for one identity");
+    const rawFiles = await fs.readdir(path.join(out, "raw", manifest.sessions[0].project_dir));
+    assert.equal(rawFiles.length, 2);
+    for (const row of manifest.sessions) {
+      const source = sources.find((file) => path.basename(file) === row.source_file_name && path.basename(path.dirname(file)) === row.project_storage_dir);
+      assert.deepEqual(await fs.readFile(path.join(out, row.raw_export_file)), await fs.readFile(source), "each Raw file is the selected session");
+    }
+    assert.deepEqual(manifest.skipped_sources.map((entry) => path.relative(projects, entry.file)), [path.join("-work-Case", `${ids.upper}.orphaned-1.jsonl`)]);
+    assert.equal(manifest.skipped_sources_outside_selection, 2);
+    assert.equal(result.skippedSources, 1);
+    assert.equal(result.skippedSourcesOutsideSelection, 2);
+    const archiveText = [manifestText, decodeEntities(await fs.readFile(path.join(out, "index.md"), "utf8")), await fs.readFile(path.join(out, "index.html"), "utf8"), await fs.readFile(path.join(out, "README.txt"), "utf8")].join("\n");
+    for (const foreign of ["/work/case", "-work-lower", ids.lower, ids.sharedLower, "Other project prompt", "C:\\\\Work", "C:\\Work"]) {
+      assert.ok(!archiveText.includes(foreign), `the project archive does not name ${foreign}`);
+    }
+    assert.match(await fs.readFile(path.join(out, "README.txt"), "utf8"), /outside this project selection: 2/);
+
+    // Control: a Windows recorded path matches its lexical variants on every host.
+    const windows = await exportClaudeCodeArchive({ claudeHome: home, outputDirectory: path.join(root, "windows"), scope: "project", project: "c:/WORK/win/" });
+    assert.deepEqual(windows.rows.map((row) => row.source_session_id), [ids.windows]);
+    assert.equal(windows.skippedSources, 0);
+    assert.equal(windows.skippedSourcesOutsideSelection, 3);
+
+    // Control: --all keeps its full coverage of skipped files.
+    const all = await exportClaudeCodeArchive({ claudeHome: home, outputDirectory: path.join(root, "all"), scope: "all" });
+    assert.equal(all.exportedSessionCount, 5);
+    assert.equal(all.exportedProjectCount, 3);
+    const allManifest = JSON.parse(await fs.readFile(all.manifestPath, "utf8"));
+    assert.equal(allManifest.skipped_sources.length, 3);
+    assert.equal(allManifest.skipped_sources_outside_selection, 0);
+
+    const listed = await listClaudeCodeProjects({ claudeHome: home });
+    assert.deepEqual(listed.projects.map((project) => [project.cwd, project.sessions]).sort(), [["/work/Case", 2], ["/work/case", 2], ["C:\\Work\\Win", 1]].sort());
+  } finally {
+    await fs.rm(root, { recursive: true, force: true });
+  }
+});
+
+test("split subagent responses and whitespace fragments are joined like assistant responses", async () => {
+  const root = await tempRoot("claude-subagent-fragments-");
+  try {
+    const home = path.join(root, "home");
+    const token = "R".repeat(45);
+    const codeParts = ["```js\nconst a = 1;", "   \n", "const b = 2;\n```"];
+    const stamp = (second) => `2026-12-04T09:00:${String(second).padStart(2, "0")}.000Z`;
+    const user = (sessionId, uuid, second, content, extra = {}) => ({ type: "user", uuid, parentUuid: null, sessionId, cwd: ALPHA_CWD, timestamp: stamp(second), message: { role: "user", content }, ...extra });
+    const answer = (sessionId, uuid, second, messageId, text, extra = {}) => ({ type: "assistant", uuid, parentUuid: null, sessionId, cwd: ALPHA_CWD, timestamp: stamp(second), message: { id: messageId, role: "assistant", content: [{ type: "text", text }] }, ...extra });
+    const subagent = (agentId) => ({ isSidechain: true, agentId });
+    const split = "c1111111-1111-4111-8111-111111111111";
+    const whole = "c2222222-2222-4222-8222-222222222222";
+    await writeJsonl(path.join(home, "projects", "-work-alpha", `${split}.jsonl`), [
+      user(split, "s0", 0, "<system-reminder>tag only</system-reminder>"),
+      user(split, "s1", 1, "Automatic context.", { isMeta: true }),
+      user(split, "s2", 2, "Show code."),
+      answer(split, "s3", 3, "msg_code", codeParts[0]),
+      answer(split, "s4", 4, "msg_code", codeParts[1]),
+      answer(split, "s5", 5, "msg_code", codeParts[2]),
+      answer(split, "s6", 6, "msg_blank", "  \n"),
+      user(split, "s7", 7, "Delegated task.", subagent("agent-1")),
+      answer(split, "s8", 8, "msg_sub", "Authorization: Bearer", subagent("agent-1")),
+      answer(split, "s9", 9, "msg_sub", token, subagent("agent-1")),
+      answer(split, "s10", 10, "msg_sub", "Other agent.", subagent("agent-2")),
+      answer(split, "s11", 11, "msg_sub_next", "Next subagent message.", subagent("agent-1")),
+      answer(split, "s12", 12, "msg_last", "Main answer."),
+    ]);
+    // Control: the same responses, each stored as one complete record.
+    await writeJsonl(path.join(home, "projects", "-work-alpha", `${whole}.jsonl`), [
+      user(whole, "w0", 0, "<system-reminder>tag only</system-reminder>"),
+      user(whole, "w1", 1, "Automatic context.", { isMeta: true }),
+      user(whole, "w2", 2, "Show code."),
+      answer(whole, "w3", 3, "msg_code", codeParts.join("\n\n")),
+      answer(whole, "w6", 6, "msg_blank", "  \n"),
+      user(whole, "w7", 7, "Delegated task.", subagent("agent-1")),
+      answer(whole, "w8", 8, "msg_sub", `Authorization: Bearer\n\n${token}`, subagent("agent-1")),
+      answer(whole, "w10", 10, "msg_sub", "Other agent.", subagent("agent-2")),
+      answer(whole, "w11", 11, "msg_sub_next", "Next subagent message.", subagent("agent-1")),
+      answer(whole, "w12", 12, "msg_last", "Main answer."),
+    ]);
+    for (const exportProfile of ["complete", "readable"]) {
+      const result = await exportClaudeCodeArchive({ claudeHome: home, outputDirectory: path.join(root, exportProfile), scope: "all", exportProfile });
+      const body = async (sessionId) => {
+        const row = result.rows.find((candidate) => candidate.source_session_id === sessionId);
+        const markdown = await fs.readFile(path.join(root, exportProfile, row.markdown_file), "utf8");
+        return { row, text: markdown.slice(markdown.indexOf("\n## ")) };
+      };
+      const splitBody = await body(split);
+      const wholeBody = await body(whole);
+      assert.equal(splitBody.text, wholeBody.text, `${exportProfile}: split and complete responses render the same`);
+      assert.deepEqual(splitBody.row.reading_entries, wholeBody.row.reading_entries, `${exportProfile}: both passes count the same messages`);
+      assert.ok(splitBody.text.includes(codeParts.join("\n\n")), `${exportProfile}: the whitespace fragment inside the code block is kept`);
+      assert.ok(splitBody.text.includes("Bearer <REDACTED>") && !splitBody.text.includes(token), `${exportProfile}: a secret split across subagent fragments is masked`);
+      const headings = decodeEntities(splitBody.text).split("\n").filter((line) => line.startsWith("## ")).map((line) => line.replace(/ · .*$/, ""));
+      assert.deepEqual(headings, [
+        "## Probable runtime context (identified by tag only) – system-reminder",
+        "## Automatic runtime context",
+        "## User",
+        "## Assistant",
+        "## Subagent input",
+        "## Subagent response",
+        "## Subagent response",
+        "## Subagent response",
+        "## Assistant",
+      ], `${exportProfile}: inputs, other agents and other messages stay separate; a blank response stays hidden`);
+      assert.deepEqual(splitBody.row.reading_entries, { ASSISTANT: 2, RUNTIME_CONTEXT: 2, SUBAGENT: 4, USER: 1 });
+    }
+  } finally {
+    await fs.rm(root, { recursive: true, force: true });
+  }
+});
+
+test("one message split into many fragments is bounded by the message size limit", async () => {
+  assert.equal(MAX_MESSAGE_TEXT_BYTES, 32 * 1024 * 1024, "the limit equals the shared per-record retention limit");
+  const root = await tempRoot("claude-message-limit-");
+  try {
+    const home = path.join(root, "home");
+    const id = "d1111111-1111-4111-8111-111111111111";
+    const fragmentCount = 50;
+    const fragment = (index) => `${String(index).padStart(4, "0")}:${"z".repeat(1019)}`;
+    const records = [{ type: "user", uuid: "u0", parentUuid: null, sessionId: id, cwd: ALPHA_CWD, timestamp: "2026-12-04T09:00:00.000Z", message: { role: "user", content: "Long answer, please." } }];
+    for (let index = 0; index < fragmentCount; index += 1) {
+      records.push({ type: "assistant", uuid: `f${index}`, parentUuid: index ? `f${index - 1}` : "u0", sessionId: id, cwd: ALPHA_CWD, timestamp: "2026-12-04T09:00:01.000Z", message: { id: "msg_long", role: "assistant", content: [{ type: "text", text: fragment(index) }] } });
+    }
+    const file = path.join(home, "projects", "-work-alpha", `${id}.jsonl`);
+    await writeJsonl(file, records);
+    const sourceHash = sha256(await fs.readFile(file));
+    const totalBytes = fragmentCount * 1024 + (fragmentCount - 1) * 2;
+    const noAssets = { beginAttachment: async () => {}, abortRecord: async () => {}, commitRecord: async () => {} };
+
+    // Control: a limit that fits the joined message delivers it whole.
+    const delivered = [];
+    await renderSessionMessages(file, { includeTools: false, maxMessageBytes: totalBytes }, async (message) => { delivered.push(message); });
+    assert.equal(delivered.length, 2);
+    assert.equal(Buffer.byteLength(delivered[1].text), totalBytes);
+    assert.equal(delivered[1].text, Array.from({ length: fragmentCount }, (_, index) => fragment(index)).join("\n\n"));
+    assert.deepEqual((await scanSessionForReading(file, id, { assetStore: noAssets, includeTools: false, maxMessageBytes: totalBytes })).entryCounts, { ASSISTANT: 1, USER: 1 });
+
+    // One byte less stops both passes with an explicit error.
+    await assert.rejects(renderSessionMessages(file, { includeTools: false, maxMessageBytes: totalBytes - 1 }, async () => {}), { code: "MESSAGE_SIZE_LIMIT" });
+    await assert.rejects(scanSessionForReading(file, id, { assetStore: noAssets, includeTools: false, maxMessageBytes: totalBytes - 1 }), { code: "MESSAGE_SIZE_LIMIT" });
+
+    // The export stops through the regular abort path: the source stays
+    // unchanged, the generation stays marked incomplete, no reading view is published.
+    const out = path.join(root, "out");
+    await assert.rejects(exportClaudeCodeArchive({ claudeHome: home, outputDirectory: out, scope: "all", maxMessageBytes: 8 * 1024 }), (error) => error.code === "MESSAGE_SIZE_LIMIT" && /nothing was shortened/.test(error.message));
+    assert.equal(sha256(await fs.readFile(file)), sourceHash);
+    await fs.access(path.join(out, "EXPORT_INCOMPLETE.txt"));
+    await assert.rejects(fs.access(path.join(out, "manifest.json")));
+    assert.deepEqual(await fs.readdir(path.join(out, "markdown")).then((dirs) => Promise.all(dirs.map((dir) => fs.readdir(path.join(out, "markdown", dir))))).then((lists) => lists.flat()), [], "no partial Markdown file is published");
+    await assert.rejects(exportClaudeCodeArchive({ claudeHome: home, outputDirectory: path.join(root, "invalid"), scope: "all", maxMessageBytes: 0 }), RangeError);
+
+    // Control: the default limit exports the complete message.
+    const result = await exportClaudeCodeArchive({ claudeHome: home, outputDirectory: path.join(root, "default"), scope: "all" });
+    const markdown = await fs.readFile(path.join(root, "default", result.rows[0].markdown_file), "utf8");
+    for (let index = 0; index < fragmentCount; index += 1) assert.ok(markdown.includes(fragment(index)));
+  } finally {
+    await fs.rm(root, { recursive: true, force: true });
+  }
+});
+
+test("timestamps are compared with every supported fractional digit", async () => {
+  // 800 microseconds apart: equal at millisecond precision, not here.
+  assert.equal(compareTimestamps("2026-12-04T09:00:00.000100Z", "2026-12-04T09:00:00.000900Z"), -1);
+  assert.equal(compareTimestamps("2026-12-04T09:00:00.000900Z", "2026-12-04T09:00:00.000100Z"), 1);
+  // Mixed numbers of fractional digits.
+  assert.equal(compareTimestamps("2026-12-04T09:00:00.5Z", "2026-12-04T09:00:00.500000001Z"), -1);
+  assert.equal(compareTimestamps("2026-12-04T09:00:00.5Z", "2026-12-04T09:00:00.123456Z"), 1);
+  // Different offsets.
+  assert.equal(compareTimestamps("2026-12-04T11:00:00.000001+02:00", "2026-12-04T09:00:00.000002Z"), -1);
+  assert.equal(compareTimestamps("2026-12-04T09:00:00Z", "2026-12-04T10:00:00-02:00"), -1);
+  // Two representations of the same instant.
+  assert.equal(compareTimestamps("2026-12-04T09:00:00.5Z", "2026-12-04T10:00:00.500000000+01:00"), 0);
+  assert.equal(compareTimestamps("2026-12-04T09:00:00Z", "2026-12-04T09:00:00.000Z"), 0);
+
+  const root = await tempRoot("claude-precision-");
+  try {
+    const home = path.join(root, "home");
+    const id = "e1111111-1111-4111-8111-111111111111";
+    const record = (uuid, timestamp) => ({ type: "user", uuid, parentUuid: null, sessionId: id, cwd: ALPHA_CWD, timestamp, message: { role: "user", content: "x" } });
+    await writeJsonl(path.join(home, "projects", "-work-alpha", `${id}.jsonl`), [
+      record("t1", "2026-12-04T09:00:00.000500Z"),
+      record("t2", "2026-12-04T09:00:00.000900Z"),
+      record("t3", "2026-12-04T09:00:00.000100Z"),
+      record("t4", "2026-12-04T08:59:59.000999-00:00"),
+      record("t5", "2026-12-04T09:00:00.000900+00:00"),
+    ]);
+    const [discovered] = (await discoverClaudeCodeSessions(home)).sessions;
+    const meta = await readClaudeCodeSessionMeta(discovered);
+    assert.equal(meta.timestamp, "2026-12-04T08:59:59.000999-00:00");
+    assert.equal(meta.latestTimestamp, "2026-12-04T09:00:00.000900Z", "the first of two equal instants keeps its original form");
+  } finally {
+    await fs.rm(root, { recursive: true, force: true });
+  }
 });
 
 test("pilot CLI reports usage errors and exports with JSON output", async () => {
