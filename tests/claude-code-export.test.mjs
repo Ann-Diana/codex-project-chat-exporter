@@ -1824,3 +1824,64 @@ test("CLI errors and outputs show dynamic values with visible escapes and keep e
     await fs.rm(root, { recursive: true, force: true });
   }
 });
+
+test("unpaired surrogates are escaped losslessly and stay apart from U+FFFD", async () => {
+  const root = await tempRoot("claude-list-surrogates-");
+  try {
+    const [HIGH, LOW, FFFD, PAIR] = [ch(0xd800), ch(0xdc00), ch(0xfffd), ch(0x1f600)];
+    // Unit level: escapes, the real replacement character, literal escape text and a valid pair.
+    assert.equal(displayField(`a${HIGH}b`), `a${BS}uD800b`);
+    assert.equal(displayField(`a${LOW}b`), `a${BS}uDC00b`);
+    assert.equal(displayField(`a${LOW}${HIGH}b`), `a${BS}uDC00${BS}uD800b`, "a reversed pair is two unpaired surrogates");
+    assert.equal(displayField(`a${HIGH}`), `a${BS}uD800`);
+    assert.equal(displayField(`a${FFFD}b`), `a${FFFD}b`);
+    assert.equal(displayField(`a${PAIR}b`), `a${PAIR}b`);
+    assert.equal(displayField(`a${BS}uD800b`), `a${BS}${BS}uD800b`);
+    assert.equal(displayField(`a${BS}${HIGH}b`), `a${BS}${BS}${BS}uD800b`);
+    assert.equal(decodeDisplay(displayField(`a${BS}${HIGH}b`)), `a${BS}${HIGH}b`);
+    assert.equal(formatProjectLine({ sessions: 1, latestTimestamp: "", cwd: "", projectStorageDirs: [`d${HIGH}`] }), `1${TAB}${TAB}(unknown) d${BS}uD800`);
+
+    const home = path.join(root, "home");
+    const cwds = [
+      `/work/s${HIGH}x`,
+      `/work/s${LOW}x`,
+      `/work/s${LOW}${HIGH}x`,
+      `/work/s${HIGH}`,
+      `/work/s${FFFD}x`,
+      `/work/s${BS}uD800x`,
+      `/work/s${BS}uDC00x`,
+      `/work/s${BS}${HIGH}x`,
+      `/work/s${PAIR}x`,
+    ];
+    const ids = cwds.map((_, index) => `e8${String(index).padStart(6, "0")}-1111-4111-8111-111111111111`);
+    for (const [index, cwd] of cwds.entries()) await writeJsonl(path.join(home, "projects", `-work-${index}`, `${ids[index]}.jsonl`), minimalSession(ids[index], cwd));
+    const cli = path.resolve("bin/export-claude-code-chats.mjs");
+
+    // The real CLI process with buffered stdout: the bytes are valid UTF-8,
+    // only the real U+FFFD prints as U+FFFD, and every line decodes back.
+    const { stdout: bytes } = await execute(process.execPath, [cli, "--claude-home", home, "--list"], { encoding: "buffer" });
+    const text = new TextDecoder("utf-8", { fatal: true }).decode(bytes);
+    assert.equal([...text].filter((char) => char === FFFD).length, 1, "only the recorded replacement character is printed as U+FFFD");
+    assert.ok(text.includes(PAIR), "a valid surrogate pair prints as its character");
+    const lines = text.split(LF).filter(Boolean);
+    assert.equal(lines.length, cwds.length, "one line per project");
+    const shown = lines.map((line) => {
+      const columns = line.split(TAB);
+      assert.equal(columns.length, 3, JSON.stringify(line));
+      return columns[2];
+    });
+    assert.equal(new Set(shown).size, shown.length, "different paths never look the same");
+    assert.deepEqual(shown.map(decodeDisplay).sort(), [...cwds].sort());
+    assert.ok(shown.includes(`/work/s${BS}uD800x`) && shown.includes(`/work/s${BS}${BS}uD800x`));
+
+    // --json keeps the original values, also after UTF-8 encoding.
+    const { stdout: jsonBytes } = await execute(process.execPath, [cli, "--claude-home", home, "--list", "--json"], { encoding: "buffer" });
+    const parsed = JSON.parse(new TextDecoder("utf-8", { fatal: true }).decode(jsonBytes));
+    assert.deepEqual(parsed.projects.map((project) => project.cwd).sort(), [...cwds].sort());
+    // The original value still selects only its own project, not the one with U+FFFD.
+    const selected = await exportClaudeCodeArchive({ claudeHome: home, outputDirectory: path.join(root, "out"), scope: "project", project: cwds[0], exportProfile: "readable" });
+    assert.deepEqual(selected.rows.map((row) => row.source_session_id), [ids[0]]);
+  } finally {
+    await fs.rm(root, { recursive: true, force: true });
+  }
+});
