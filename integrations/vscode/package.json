@@ -1,8 +1,8 @@
 {
   "name": "codex-project-chat-exporter-vscode",
   "displayName": "Codex Project Chat Exporter",
-  "description": "Export OpenAI Codex chat history locally to Markdown, HTML, Word (DOCX) and searchable PDF. Current project, previous projects or all sessions.",
-  "version": "0.2.32",
+  "description": "Export OpenAI Codex and Claude Code chat history locally to Markdown, HTML, Word (DOCX) and searchable PDF. Current project, previous projects or all sessions.",
+  "version": "0.2.33",
   "publisher": "ann-diana",
   "license": "MIT",
   "pricing": "Free",
@@ -99,6 +99,12 @@
           "default": "",
           "scope": "machine",
           "description": "Optional absolute local Codex home folder. Leave empty to use CODEX_HOME or the default local .codex folder."
+        },
+        "codexProjectChatExporter.claudeHome": {
+          "type": "string",
+          "default": "",
+          "scope": "machine",
+          "description": "Optional absolute local Claude Code home directory. Leave empty to use CLAUDE_CONFIG_DIR or the default .claude folder. Configure in User settings."
         },
         "codexProjectChatExporter.pathStyle": {
           "type": "string",

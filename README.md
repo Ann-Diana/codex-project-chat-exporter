@@ -80,9 +80,9 @@ VS Code must trust the local workspace before the extension can run; the package
 
 The command asks in this order:
 
-1. scope: **Current Workspace**, **Project from Codex history…** or **All Sessions**;
+1. source (**Codex** or **Claude Code**), then **Current Workspace**, a project from that source’s history or **All Sessions**;
 2. metadata association and, when required, confirmation of a historical recorded path;
-3. profile: **Complete export**, **Readable export** or **Source snapshots**;
+3. profile: **Complete export**, **Readable export** or, for Codex, **Source snapshots**;
 4. format: **Standard formats only**, **Add DOCX**, **Add PDF** or **Add DOCX and PDF**;
 5. base folder for a new dated export subfolder;
 6. export.
@@ -91,7 +91,7 @@ The command asks in this order:
 
 ## Direct CLI
 
-The MJS entry point is the non-interactive CLI for the same export core.
+The MJS entry point is the non-interactive CLI for the Codex export core. For Claude Code, see the [source and CLI guide](docs/claude-code-source.md).
 
 Show the complete option and exit-code contract:
 

@@ -6,6 +6,11 @@ The latest published release is `v0.4.0`, dated 2026-09-23.
 
 ## Unreleased
 
+### VS Code extension candidate 0.2.33
+
+- Choose Codex or Claude Code before selecting the workspace, a recorded project or all local sessions. Claude Code uses the Complete or Readable profile with optional DOCX and PDF, and supports a user-configured local home.
+- Align the Claude HTML index with the Codex index and confine PDF links to their visible text. Refine heading size and reading-notice spacing.
+
 ### VS Code extension candidate 0.2.32
 
 - Update the bundled stream-json dependency from 3.5.0 to 3.7.0 to address three security advisories.

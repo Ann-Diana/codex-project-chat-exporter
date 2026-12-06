@@ -1,10 +1,10 @@
 # Codex Project Chat Exporter for Visual Studio Code
 
-Export your local OpenAI Codex conversations to Markdown, HTML, editable Word documents and searchable PDFs.
+Export your local OpenAI Codex and Claude Code conversations to Markdown, HTML, editable Word documents and searchable PDFs.
 
 Choose your current workspace, a previous project or all local sessions. Keep the results for project documentation, review or handoff.
 
-**Free and open source. No telemetry or cloud conversion. No separate Node.js installation required.** Original Codex data remains unchanged.
+**Free and open source. No telemetry or cloud conversion. No separate Node.js installation required.** Original session data remains unchanged.
 
 [![VS Code](https://img.shields.io/badge/VS%20Code-1.101%2B-007ACC?style=flat-square)](#requirements)
 [![Manual test](https://img.shields.io/badge/manual%20test-Windows-0078D4?style=flat-square)](#tested-scope-and-limits)
@@ -15,15 +15,15 @@ Choose your current workspace, a previous project or all local sessions. Keep th
   <img src="images/codex-project-chat-exporter-hero.png" alt="Illustration of Codex chat windows being exported" width="820">
 </p>
 
-> **Open Codex Exporter → Export… → choose a scope and profile → Add DOCX and PDF → choose a base folder.**
+> **Open Codex Exporter → Export… → choose Codex or Claude Code, scope and profile → Add DOCX and PDF → choose a base folder.**
 
-DOCX and PDF are generated directly on your computer, without Word or LibreOffice. Local Codex session files are required; ordinary ChatGPT web conversations and cloud-only tasks are outside the supported scope.
+DOCX and PDF are generated directly on your computer, without Word or LibreOffice. Local Codex or Claude Code session files are required; ordinary ChatGPT web conversations and cloud-only tasks are outside the supported scope.
 
 ## Requirements
 
 - Visual Studio Code Desktop 1.101 or newer
 - a trusted local VS Code window
-- local Codex session data
+- local Codex or Claude Code session data
 
 The packaged VSIX includes the exporter runtime. No separate Node.js installation or office suite is required.
 
@@ -48,8 +48,8 @@ code --install-extension "C:\path\to\codex-project-chat-exporter-vscode-<version
 
 Open **Codex Exporter** in the Activity Bar and select **Export…**, or run **Codex Export: Export…**. Choose:
 
-1. **Scope** – Current Workspace, Project from Codex history… or All Sessions.
-2. **Profile** – Complete export, Readable export or Source snapshots.
+1. **Source and scope** – choose Codex or Claude Code, then Current Workspace, a project from its history or All Sessions.
+2. **Profile** – Complete export, Readable export or, for Codex, Source snapshots.
 3. **Document formats** – standard formats only, DOCX, PDF or both.
 4. **Base folder** – each export creates a new subfolder, for example `Codex-Export_2026-11-29_15-30-00`. If the name already exists, the exporter adds a unique suffix and starts the export without overwriting existing files.
 
@@ -63,13 +63,13 @@ If the base path is occupied by a file or a file conflict occurs inside a runnin
 
 - **Current Workspace** matches the open local folder against stored `cwd` metadata by exact path identity. It does not inspect arbitrary workspace files or fall back to fuzzy matching.
 - **Project from Codex history…** selects an exact recorded path even when the former folder no longer exists.
-- **All Sessions** includes all detected active and archived local sessions.
+- **All Sessions** includes the selected source’s local sessions, including active and archived sessions for Codex. Claude Code project selection uses the first working directory found within the routing limit; All Sessions also includes unrouted transcripts.
 
 ### Profiles and formats
 
 - **Complete export** includes readable views, manifests, assets and verified Raw JSONL snapshots.
 - **Readable export** includes readable views, manifests and assets without new Raw snapshots.
-- **Source snapshots** preserves verified Raw JSONL with a reduced HTML index and no Markdown transcripts.
+- **Source snapshots** (Codex only) preserves verified Raw JSONL with a reduced HTML index and no Markdown transcripts.
 
 DOCX, PDF or both can be added to any profile. Both document formats are rendered directly from the shared document model; PDF is not converted from DOCX. Selected PNG and JPEG images appear inline and are also preserved in the deduplicated asset folder.
 
@@ -95,11 +95,12 @@ DOCX, PDF or both can be added to any profile. Both document formats are rendere
 
 - **Output Directory** (`codexProjectChatExporter.outputDirectory`) – optional absolute local base folder for dated export subfolders. If empty, the extension asks for a folder for every export. Picker selections apply only to the current run.
 - **Codex Home** (`codexProjectChatExporter.codexHome`) – optional absolute local Codex data directory. If empty, the extension uses `CODEX_HOME` or the default `.codex` folder.
-- **Path Style** (`codexProjectChatExporter.pathStyle`) – short Windows-friendly paths or longer readable names.
+- **Claude Home** (`codexProjectChatExporter.claudeHome`) – optional absolute local Claude Code data directory. Defaults to `CLAUDE_CONFIG_DIR` or the local `.claude` folder.
+- **Path Style** (Codex only) (`codexProjectChatExporter.pathStyle`) – short Windows-friendly paths or longer readable names.
 - **Include Tools** (`codexProjectChatExporter.includeTools`) – disabled by default; includes potentially sensitive Tool, Browser and `view_image` records plus selected assets in readable outputs. Raw JSONL remains unchanged.
 - **Diagnostic Output** (`codexProjectChatExporter.diagnosticOutput`) – writes message-free, path-redacted timing information for a troubleshooting run.
 
-Output Directory and Codex Home accept only absolute local paths. Web, remote, UNC and Windows device locations are rejected. A mapped drive can still be network-backed without being reliably identifiable as such.
+Output Directory, Codex Home and Claude Home accept only absolute local paths. Web, remote, UNC and Windows device locations are rejected. A mapped drive can still be network-backed without being reliably identifiable as such.
 
 ## Commands
 

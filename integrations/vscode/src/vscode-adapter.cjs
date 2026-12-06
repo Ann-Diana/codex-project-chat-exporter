@@ -40,10 +40,17 @@ const DOCUMENT_FORMATS = Object.freeze([
   { label: "Add PDF", description: "Create one deterministic PDF reading view per exported session", documentFormats: ["pdf"] },
   { label: "Add DOCX and PDF", description: "Create both deterministic document reading views in one export", documentFormats: ["docx", "pdf"] },
 ]);
+const EXPORT_SOURCES = Object.freeze([{ label: "Codex", source: "codex" }, { label: "Claude Code", source: "claude-code" }]);
 const EXPORT_SCOPES = Object.freeze([
   { label: "Current Workspace", detail: "Export sessions recorded for the folder currently open in VS Code", scope: "project" },
   { label: "Project from Codex history…", detail: "Choose sessions recorded for a different, moved or renamed project folder", scope: "recorded-project" },
   { label: "All Sessions", detail: "Export all local Codex sessions", scope: "all" },
+]);
+
+const CLAUDE_SCOPES = Object.freeze([
+  EXPORT_SCOPES[0],
+  { label: "Project from Claude Code history…", detail: "Choose an original recorded working directory", scope: "recorded-project" },
+  { label: "All Sessions", detail: "Export all local Claude Code sessions", scope: "all" },
 ]);
 
 function createExtensionAdapter(vscode, injected = {}) {
@@ -110,21 +117,29 @@ function createExtensionAdapter(vscode, injected = {}) {
   async function exportFromQuickPick(context) {
     return withExclusiveExport(async () => {
       ensureDesktopLocalExtensionHost();
-      const picked = await vscode.window.showQuickPick(EXPORT_SCOPES, { placeHolder: "Choose what to export" });
+      const source = await chooseSource();
+      if (!source) return undefined;
+      const picked = await vscode.window.showQuickPick(source === "claude-code" ? CLAUDE_SCOPES : EXPORT_SCOPES, { placeHolder: "Choose what to export" });
       if (!picked) return undefined;
       writeDiagnostic("scope_selected", { selected_scope: picked.scope });
-      return continueInteractiveExport(context, picked.scope);
+      return continueInteractiveExport(context, picked.scope, source);
     });
   }
 
   async function exportInteractiveScope(context, scope) {
     return withExclusiveExport(async () => {
       ensureDesktopLocalExtensionHost();
-      return continueInteractiveExport(context, scope);
+      const source = await chooseSource();
+      if (source) return continueInteractiveExport(context, scope, source);
     });
   }
 
-  async function continueInteractiveExport(context, scope, replacementBase) {
+  async function chooseSource() {
+    const picked = await vscode.window.showQuickPick(EXPORT_SOURCES, { placeHolder: "Choose a conversation source" });
+    return EXPORT_SOURCES.includes(picked) ? picked.source : null;
+  }
+
+  async function continueInteractiveExport(context, scope, source, replacementBase) {
     // The project picker itself opens session streams. Check a configured base first.
     const configured = replacementBase || getUserOnlyConfigValue("outputDirectory", "");
     if (configured) {
@@ -132,28 +147,85 @@ function createExtensionAdapter(vscode, injected = {}) {
       if (!base) return undefined;
       if (await baseIsFile(base)) {
         await showDestinationCollision(context, { outputDirectory: base }, { code: "EXPORT_BASE_UNAVAILABLE" },
-          next => continueInteractiveExport(context, scope, next));
+          next => continueInteractiveExport(context, scope, source, next));
         return undefined;
       }
     }
     let prepared;
     try {
-      prepared = await resolveInteractiveSelection(context, scope);
+      prepared = source === "claude-code" ? await resolveClaudeSelection(context, scope, configured) : await resolveInteractiveSelection(context, scope);
     } catch (error) {
       if (error?.code === "EXPORT_CANCELLED") return undefined;
       const message = safeErrorMessage(error);
       outputChannel?.appendLine(`Export failed: ${message}`);
-      vscode.window.showErrorMessage(`Codex export failed: ${message}`);
+      vscode.window.showErrorMessage(`Export failed: ${message}`);
       throw error;
     }
     if (!prepared) return undefined;
-    const pickedProfile = await vscode.window.showQuickPick(EXPORT_PROFILES, { placeHolder: "Choose an export profile" });
+    const profiles = source === "claude-code" ? EXPORT_PROFILES.filter(item => Object.hasOwn(prepared.exporter.CLAUDE_EXPORT_PROFILES, item.profile)) : EXPORT_PROFILES;
+    const pickedProfile = await vscode.window.showQuickPick(profiles, { placeHolder: "Choose an export profile" });
     if (!pickedProfile) return undefined;
     writeDiagnostic("profile_selected", { profile: pickedProfile.profile });
     const pickedFormats = await vscode.window.showQuickPick(DOCUMENT_FORMATS, { placeHolder: "Choose optional document formats" });
     if (!pickedFormats) return undefined;
     writeDiagnostic("document_formats_selected", { document_formats: pickedFormats.documentFormats });
     return runExport(context, prepared.scopeOptions, pickedProfile.profile, pickedFormats.documentFormats, { ...prepared, outputDirectory: replacementBase, lockHeld: true });
+  }
+
+  async function resolveClaudeSelection(context, scope, outputBase) {
+    if ((vscode.workspace.workspaceFolders || []).some(folder => folder.uri?.scheme !== "file")) {
+      throw new Error("Claude Code export requires a local VS Code window.");
+    }
+    const configured = getUserOnlyConfigValue("claudeHome", "");
+    const claudeHome = validateLocalAbsolutePath(configured || process.env.CLAUDE_CONFIG_DIR || deps.path.join(deps.os.homedir(), ".claude"), CONFIG_SECTION + ".claudeHome");
+    if (!claudeHome) return null;
+    const exporter = await deps.loadExporter(context, "claude-code");
+    const prepared = { exporter, claudeHome };
+    if (scope === "all") return { ...prepared, scopeOptions: { scope: "all" } };
+    let workspacePath;
+    if (scope === "project" && vscode.workspace.workspaceFolders?.length) {
+      workspacePath = await getLocalWorkspacePath();
+      if (!workspacePath) return null;
+    }
+    const controller = new AbortController();
+    const projects = await vscode.window.withProgress({ location: vscode.ProgressLocation.Notification, title: "Finding Claude Code projects", cancellable: true }, async (_progress, token) => {
+      const cancellation = token?.onCancellationRequested?.(() => controller.abort());
+      try {
+        if (token?.isCancellationRequested) controller.abort();
+        return await exporter.listRoutableClaudeProjects({ claudeHome, outputBase, abortSignal: controller.signal });
+      } finally {
+        cancellation?.dispose?.();
+      }
+    });
+    let selected;
+    if (scope === "project") {
+      const workspaceKey = exporter.claudeProjectIdentity(workspacePath);
+      selected = projects.find(project => workspaceKey && exporter.claudeProjectIdentity(project.cwd) === workspaceKey);
+      if (!selected) {
+        const history = "Choose a recorded project";
+        const all = "All Claude Code sessions";
+        const action = await vscode.window.showWarningMessage("No recorded Claude Code project matches the current workspace.", ...(projects.length ? [history] : []), all);
+        if (action === all) return { ...prepared, scopeOptions: { scope: "all" } };
+        if (action !== history) return null;
+      }
+    }
+    if (!selected) {
+      if (!projects.length) {
+        vscode.window.showWarningMessage("No Claude Code working directories were found within the routing limit. Choose All Sessions to include unrouted transcripts.");
+        return null;
+      }
+      const show = value => exporter.displayField(value, character => character === "$" || character === "\uFFFD");
+      const items = projects.map(project => ({ label: show(project.cwd), description: formatSessionCount(project.sessionCount), project }));
+      const picked = await vscode.window.showQuickPick(items, { placeHolder: "Choose a project folder from Claude Code history" });
+      if (!items.includes(picked)) return null;
+      selected = picked.project;
+      const current = localWorkspacePathsForComparison();
+      if (current.length && !current.some(folder => exporter.claudeProjectIdentity(folder) === exporter.claudeProjectIdentity(selected.cwd))) {
+        const action = await vscode.window.showWarningMessage(`Export ${formatSessionCount(selected.sessionCount)} recorded under ${picked.label}? This differs from the current workspace folder.`, { modal: true }, "Export recorded sessions");
+        if (action !== "Export recorded sessions") return null;
+      }
+    }
+    return { ...prepared, scopeOptions: { scope: "project", project: selected.cwd, expectedProjectBinding: selected.binding } };
   }
 
   async function resolveInteractiveSelection(context, scope) {
@@ -390,7 +462,7 @@ function createExtensionAdapter(vscode, injected = {}) {
 
   async function withExclusiveExport(callback) {
     if (exportRunning) {
-      vscode.window.showWarningMessage("A Codex export is already running. Wait for it to finish before starting another export.");
+      vscode.window.showWarningMessage("An export is already running. Wait for it to finish before starting another export.");
       return undefined;
     }
     exportRunning = true;
@@ -440,6 +512,13 @@ function createExtensionAdapter(vscode, injected = {}) {
     const config = getConfig();
     const exporter = prepared.exporter || await deps.loadExporter(context);
     const configuredProfile = resolveConfiguredProfile(explicitProfile);
+    if (prepared.claudeHome) {
+      return executeExport(context, exporter, {
+        ...scopeOptions, source: "claude-code", claudeHome: prepared.claudeHome, outputDirectory,
+        createExportSubdirectory: true, exportProfile: configuredProfile, documentFormats,
+        includeTools: getUserOnlyConfigValue("includeTools", false),
+      });
+    }
     const options = {
       scope: scopeOptions.scope,
       workspacePath: scopeOptions.workspacePath,
@@ -485,6 +564,7 @@ function createExtensionAdapter(vscode, injected = {}) {
     ensureDesktopLocalExtensionHost();
     const adapterExportStartedAt = performance.now();
     const options = { ...selection, documentFormats: [...selection.documentFormats] };
+    const isClaude = options.source === "claude-code";
     const binding = previousBinding || { physical: null, selected: null };
     options.onConfirmSources = fingerprint => {
       if (previousBinding && !binding.awaitingFirstSelection && binding.selected !== fingerprint) throw createAdapterError("RECORDED_PROJECT_INVENTORY_CHANGED", "The confirmed session sources changed before the retry.");
@@ -501,10 +581,10 @@ function createExtensionAdapter(vscode, injected = {}) {
       const withProgressStartedAt = performance.now();
       writeDiagnostic("with_progress_start");
       const abortController = new AbortController();
-      const result = await vscode.window.withProgress({ location: vscode.ProgressLocation.Notification, title: "Exporting Codex sessions", cancellable: true }, async (progress, token) => {
+      const result = await vscode.window.withProgress({ location: vscode.ProgressLocation.Notification, title: isClaude ? "Exporting Claude Code sessions" : "Exporting Codex sessions", cancellable: true }, async (progress, token) => {
         const coreCallStartedAt = performance.now();
         writeDiagnostic("with_progress_enter");
-        options.onProgress = (event) => progress.report({ message: event.message });
+        options.onProgress = event => progress.report({ message: event.message || `Processing session ${event.current} of ${event.total}` });
         options.abortSignal = abortController.signal;
         const cancellation = token?.onCancellationRequested?.(() => abortController.abort());
         if (diagnosticsEnabled()) options.onDiagnostic = (event) => recordDiagnostic(event);
@@ -512,7 +592,7 @@ function createExtensionAdapter(vscode, injected = {}) {
         try {
           if (token?.isCancellationRequested) abortController.abort();
           throwIfAdapterAborted(options.abortSignal);
-          if (previousBinding && options.scope !== "all") {
+          if (!isClaude && previousBinding && options.scope !== "all") {
             if (exporter.preflightRetryBase) await exporter.preflightRetryBase(options);
             else if (deps.loadExporter === defaultLoadExporter) throw createAdapterError("PACKAGED_EXPORTER_API_MISSING", "The packaged exporter cannot verify the retry destination.");
             const current = await capturePhysicalSourceBinding(exporter, options.codexHome, options.abortSignal, options.onProgress);
@@ -521,7 +601,7 @@ function createExtensionAdapter(vscode, injected = {}) {
             }
             throwIfAdapterAborted(options.abortSignal);
           }
-          const coreResult = await exporter.exportArchive(options);
+          const coreResult = isClaude ? await exporter.exportClaudeCodeArchive(options) : await exporter.exportArchive(options);
           writeDiagnostic("core_call_end", { status: "COMPLETED", duration_ms: roundDiagnosticMs(performance.now() - coreCallStartedAt) });
           return coreResult;
         } catch (error) {
@@ -530,7 +610,7 @@ function createExtensionAdapter(vscode, injected = {}) {
           if (isRetryableDestinationError(error) && binding.physical === null) {
             const rejectedBase = error.code === "EXPORT_BASE_UNAVAILABLE";
             binding.awaitingFirstSelection = rejectedBase && binding.selected === null;
-            if (options.scope !== "all") {
+            if (!isClaude && options.scope !== "all") {
               // A base replaced after the picker cannot establish a full retry proof without reading sources.
               if (rejectedBase) throw unverifiableSources();
               binding.physical = await capturePhysicalSourceBinding(exporter, options.codexHome, options.abortSignal, options.onProgress);
@@ -578,7 +658,7 @@ function createExtensionAdapter(vscode, injected = {}) {
       }
       const message = safeErrorMessage(error);
       outputChannel.appendLine(`Export failed: ${message}`);
-      showExportNotification(() => vscode.window.showErrorMessage(`Codex export failed: ${message}`));
+      showExportNotification(() => vscode.window.showErrorMessage(`Export failed: ${message}`));
       throw error;
     }
   }
@@ -609,7 +689,7 @@ function createExtensionAdapter(vscode, injected = {}) {
           }
         }
         if (action !== "Choose Another Folder…") return;
-        const selected = await vscode.window.showOpenDialog({ canSelectFiles: false, canSelectFolders: true, canSelectMany: false, openLabel: "Use Base Folder", title: "Choose another base folder for a new Codex export subfolder" });
+        const selected = await vscode.window.showOpenDialog({ canSelectFiles: false, canSelectFolders: true, canSelectMany: false, openLabel: "Use Base Folder", title: "Choose another base folder for a new export subfolder" });
         if (!selected?.length) return;
         if (selected[0].scheme !== "file") {
           vscode.window.showWarningMessage("Choose an absolute local export folder.");
@@ -640,7 +720,7 @@ function createExtensionAdapter(vscode, injected = {}) {
   }
 
   function ensureDesktopLocalExtensionHost() {
-    if (vscode.workspace.isTrusted === false) throw new Error("Codex exports are disabled in untrusted VS Code workspaces.");
+    if (vscode.workspace.isTrusted === false) throw new Error("Exports are disabled in untrusted VS Code workspaces.");
     if (vscode.env.remoteName) throw new Error(`Remote extension hosts are not supported by this MVP: ${vscode.env.remoteName}`);
     if (vscode.env.uiKind && vscode.env.uiKind !== vscode.UIKind.Desktop) throw new Error("vscode.dev and github.dev are not supported by this MVP.");
   }
@@ -657,7 +737,7 @@ function createExtensionAdapter(vscode, injected = {}) {
     const configValue = getUserOnlyConfigValue("outputDirectory", "");
     if (configValue) return validateAbsoluteOutputDirectory(configValue);
     // Last-success records serve open actions only; picker targets are per-run.
-    const selected = await vscode.window.showOpenDialog({ canSelectFiles: false, canSelectFolders: true, canSelectMany: false, openLabel: "Use Base Folder", title: "Choose a base folder for a new Codex export subfolder" });
+    const selected = await vscode.window.showOpenDialog({ canSelectFiles: false, canSelectFolders: true, canSelectMany: false, openLabel: "Use Base Folder", title: "Choose a base folder for a new export subfolder" });
     if (selected?.length && selected[0]?.scheme !== "file") {
       vscode.window.showWarningMessage("Choose an absolute local export folder (file URI).");
       return null;
@@ -670,7 +750,7 @@ function createExtensionAdapter(vscode, injected = {}) {
     ensureDesktopLocalExtensionHost();
     const success = readLastSuccessfulExport(context);
     if (!success) {
-      vscode.window.showWarningMessage("No latest Codex export HTML index with complete, consistent verification data was found. Run an export first.");
+      vscode.window.showWarningMessage("No latest export HTML index with complete, consistent verification data was found. Run an export first.");
       return false;
     }
     return openVerifiedTarget(success.index, success.output);
@@ -680,7 +760,7 @@ function createExtensionAdapter(vscode, injected = {}) {
     ensureDesktopLocalExtensionHost();
     const success = readLastSuccessfulExport(context);
     if (!success) {
-      vscode.window.showWarningMessage("No Codex export folder with complete, consistent verification data was found. Run an export first.");
+      vscode.window.showWarningMessage("No export folder with complete, consistent verification data was found. Run an export first.");
       return false;
     }
     return openVerifiedTarget(success.output);
@@ -762,10 +842,10 @@ function createExtensionAdapter(vscode, injected = {}) {
       return true;
     } catch (error) {
       if (error?.code === "INCOMPLETE_EXPORT") {
-        vscode.window.showWarningMessage(`The saved Codex export is incomplete because ${INCOMPLETE_MARKER_NAME} is present. Use a new empty export folder, or manually inspect and remove the incomplete export before opening it.`);
+        vscode.window.showWarningMessage(`The saved export is incomplete because ${INCOMPLETE_MARKER_NAME} is present. Use a new empty export folder, or manually inspect and remove the incomplete export before opening it.`);
         return false;
       }
-      vscode.window.showWarningMessage(`The saved Codex export target cannot be opened safely because it changed after export. Run a new export before opening it. ${safeErrorMessage(error)}`);
+      vscode.window.showWarningMessage(`The saved export target cannot be opened safely because it changed after export. Run a new export before opening it. ${safeErrorMessage(error)}`);
       return false;
     }
   }
@@ -862,8 +942,12 @@ function resolveConfiguredProfile(explicitProfile) {
   return explicitProfile || "complete";
 }
 
+function formatSessionCount(count) {
+  return `${count} ${count === 1 ? "session" : "sessions"}`;
+}
+
 function formatExportSummary(sessionCount, projectCount) {
-  const sessions = `${sessionCount} ${sessionCount === 1 ? "session" : "sessions"}`;
+  const sessions = formatSessionCount(sessionCount);
   const projects = `${projectCount} ${projectCount === 1 ? "project" : "projects"}`;
   return `${sessions} across ${projects}`;
 }
@@ -873,10 +957,11 @@ function formatRuntimeSummary(timings = {}) {
   return `Runtime: ${seconds(timings.total_ms)} total | ${seconds(timings.routing_ms)} routing | ${seconds(timings.snapshots_ms)} snapshots | ${seconds((timings.processing_ms || 0) + (timings.indexes_manifest_ms || 0) + (timings.verification_ms || 0))} output`;
 }
 
-async function defaultLoadExporter(context) {
+async function defaultLoadExporter(context, source = "codex") {
   const extensionRoot = await fs.promises.realpath(path.resolve(context.extensionPath));
   const vendorRoot = path.join(context.extensionPath, "vendor", "codex-project-chat-exporter");
-  const packagedPath = path.join(vendorRoot, "bin", "export-codex-project-chats.mjs");
+  const entry = source === "claude-code" ? "lib/claude-code-export.mjs" : "bin/export-codex-project-chats.mjs";
+  const packagedPath = path.join(vendorRoot, entry);
   const integrityPath = path.join(vendorRoot, "integrity.json");
   const [vendorStat, packagedStat, integrityStat] = await Promise.all([fs.promises.lstat(vendorRoot), fs.promises.lstat(packagedPath), fs.promises.lstat(integrityPath)]).catch((error) => {
     throw Object.assign(new Error(`The packaged Codex exporter core is missing or inaccessible: ${error?.message || error}`), { code: "PACKAGED_EXPORTER_MISSING" });
@@ -898,7 +983,7 @@ async function defaultLoadExporter(context) {
     throw Object.assign(new Error("The packaged Codex exporter integrity record is invalid"), { code: "PACKAGED_EXPORTER_INTEGRITY_FAILED" });
   }
   const expectedFiles = Object.keys(integrity.files).sort(compareOpenPaths);
-  if (!expectedFiles.length || !expectedFiles.includes("bin/export-codex-project-chats.mjs") || expectedFiles.some((relative) => !isSafeIntegrityRelativePath(relative) || !isLowerHexSha256(integrity.files[relative]))) {
+  if (!expectedFiles.length || !expectedFiles.includes(entry) || expectedFiles.some((relative) => !isSafeIntegrityRelativePath(relative) || !isLowerHexSha256(integrity.files[relative]))) {
     throw Object.assign(new Error("The packaged Codex exporter integrity file list is invalid"), { code: "PACKAGED_EXPORTER_INTEGRITY_FAILED" });
   }
   const actualFiles = [];

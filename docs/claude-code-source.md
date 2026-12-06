@@ -1,6 +1,6 @@
 # Claude Code sessions (pilot)
 
-The pilot exports local Claude Code session transcripts with the existing archive layer. It is CLI-only, separate from the Codex CLI and not part of the VS Code extension yet.
+The pilot exports local Claude Code session transcripts with the existing archive layer. Use the separate Claude Code CLI or select Claude Code in the VS Code extension. Both use the same local export API.
 
 ```powershell
 node .\bin\export-claude-code-chats.mjs --list

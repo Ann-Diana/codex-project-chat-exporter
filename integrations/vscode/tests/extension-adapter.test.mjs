@@ -6,6 +6,7 @@ import path from "node:path";
 import { createHash } from "node:crypto";
 import { createRequire } from "node:module";
 import { fileURLToPath, pathToFileURL } from "node:url";
+import { createContext, createFakeVscode, createState, folder } from "./helpers/vscode-host.mjs";
 import { buildVsix } from "../scripts/build-vsix.mjs";
 
 const require = createRequire(import.meta.url);
@@ -19,83 +20,6 @@ function createExtensionAdapter(vscode, injected = {}) {
     sameRecordedPathIdentity: (left, right) => recordedPathIdentity(left) === recordedPathIdentity(right),
     ...injected,
   });
-}
-
-function createState() {
-  const values = new Map();
-  return {
-    values,
-    get(key, fallback) { return values.has(key) ? values.get(key) : fallback; },
-    async update(key, value) { values.set(key, value); },
-  };
-}
-
-function createFakeVscode(overrides = {}) {
-  const registered = new Map();
-  const treeProviders = new Map();
-  const executed = [];
-  const messages = [];
-  const opened = [];
-  const output = [];
-  const quickPicks = [];
-  const openDialogs = [];
-  const progressCalls = [];
-  const progressReports = [];
-  const config = new Map(Object.entries(overrides.config || {}));
-  const configScopes = overrides.configScopes || {};
-  const vscode = {
-    UIKind: { Desktop: 1, Web: 2 },
-    TreeItemCollapsibleState: { None: 0 },
-    ProgressLocation: { Notification: 15 },
-    env: {
-      remoteName: overrides.remoteName,
-      uiKind: overrides.uiKind || 1,
-      openExternal: async (uri) => { opened.push(uri.fsPath); return true; },
-    },
-    Uri: { file: (fsPath) => ({ scheme: "file", fsPath }) },
-    workspace: {
-      isTrusted: overrides.isTrusted !== false,
-      workspaceFolders: overrides.workspaceFolders || [],
-      getConfiguration: () => ({
-        get: (key, fallback) => configScopes[key]?.workspaceFolderValue ?? configScopes[key]?.workspaceValue ?? configScopes[key]?.globalValue ?? (config.has(key) ? config.get(key) : fallback),
-        inspect: (key) => ({ globalValue: configScopes[key]?.globalValue ?? (config.has(key) ? config.get(key) : undefined), workspaceValue: configScopes[key]?.workspaceValue, workspaceFolderValue: configScopes[key]?.workspaceFolderValue, workspaceLanguageValue: configScopes[key]?.workspaceLanguageValue, workspaceFolderLanguageValue: configScopes[key]?.workspaceFolderLanguageValue }),
-      }),
-    },
-    window: {
-      registerTreeDataProvider: (id, provider) => { treeProviders.set(id, provider); return { dispose: () => treeProviders.delete(id) }; },
-      createOutputChannel: () => ({ appendLine: (line) => output.push(line), show: () => {}, dispose: () => {} }),
-      showWarningMessage: async (message, ...actions) => { messages.push({ type: "warning", message, actions }); return overrides.warningSelector?.(message, actions); },
-      showErrorMessage: async (message, ...actions) => { messages.push({ type: "error", message, actions }); return overrides.errorMessageHandler?.(message, actions); },
-      showInformationMessage: async (message, ...actions) => { messages.push({ type: "info", message, actions }); return overrides.infoMessageHandler ? overrides.infoMessageHandler(message, actions) : overrides.infoAction; },
-      showQuickPick: async (items, options) => {
-        quickPicks.push({ items, options });
-        if (overrides.quickPickSelector) return overrides.quickPickSelector(items, options);
-        if (Object.prototype.hasOwnProperty.call(overrides, "quickPickItem")) return overrides.quickPickItem;
-        return items[0];
-      },
-      showOpenDialog: async (options) => { openDialogs.push(options); return overrides.openDialogSelector ? overrides.openDialogSelector(options) : overrides.openDialogResult || []; },
-      withProgress: async (options, task) => {
-        progressCalls.push(options);
-        const callbacks = [];
-        const result = task({ report: (event) => { overrides.progressReportHandler?.(event); progressReports.push(event); } }, { onCancellationRequested(callback) { callbacks.push(callback); return { dispose() {} }; } });
-        if (overrides.cancelProgressImmediately) callbacks.forEach(callback => callback());
-        return result;
-      },
-    },
-    commands: {
-      executeCommand: async (command, ...args) => { executed.push({ command, args }); return registered.get(command)?.(...args); },
-      registerCommand: (name, callback) => { registered.set(name, callback); return { dispose: () => registered.delete(name) }; },
-    },
-  };
-  return { vscode, registered, treeProviders, executed, messages, opened, output, quickPicks, openDialogs, progressCalls, progressReports, config };
-}
-
-function createContext(extensionPath = path.resolve(".")) {
-  return { extensionPath, subscriptions: [], globalState: createState() };
-}
-
-function folder(fsPath, scheme = "file") {
-  return { uri: { scheme, fsPath } };
 }
 
 function testFileIdentity(stat) {
@@ -199,7 +123,7 @@ const extensionPackage = JSON.parse(await fsp.readFile(path.resolve(path.dirname
   ]);
   assert.equal("codexProjectChatExporter.includeOriginalJsonl" in extensionPackage.contributes.configuration.properties, false);
   assert.equal("codexProjectChatExporter.exportProfile" in extensionPackage.contributes.configuration.properties, false);
-  assert.equal(extensionPackage.version, "0.2.32", "the Marketplace candidate must install as a distinguishable extension version");
+  assert.equal(extensionPackage.version, "0.2.33", "the Marketplace candidate must install as a distinguishable extension version");
   assert.equal(extensionPackage.contributes.configuration.properties["codexProjectChatExporter.diagnosticOutput"].default, false);
   assert.equal(extensionPackage.contributes.configuration.properties["codexProjectChatExporter.outputDirectory"].scope, "machine");
   assert.equal(extensionPackage.contributes.configuration.properties["codexProjectChatExporter.codexHome"].scope, "machine");
@@ -208,10 +132,11 @@ const extensionPackage = JSON.parse(await fsp.readFile(path.resolve(path.dirname
   assert.deepEqual(Object.fromEntries(Object.entries(extensionPackage.contributes.configuration.properties).map(([key, value]) => [key, value.default])), {
     "codexProjectChatExporter.outputDirectory": "",
     "codexProjectChatExporter.codexHome": "",
+    "codexProjectChatExporter.claudeHome": "",
     "codexProjectChatExporter.pathStyle": "short",
     "codexProjectChatExporter.includeTools": false,
     "codexProjectChatExporter.diagnosticOutput": false,
-  }, "all five setting defaults must remain stable");
+  }, "all setting defaults must remain stable");
   assert.equal(formatExportSummary(1, 1), "1 session across 1 project");
   assert.equal(formatExportSummary(2, 1), "2 sessions across 1 project");
   assert.equal(formatExportSummary(100, 20), "100 sessions across 20 projects");
@@ -232,14 +157,14 @@ const extensionPackage = JSON.parse(await fsp.readFile(path.resolve(path.dirname
 {
   const buildTemp = await fsp.realpath(await fsp.mkdtemp(path.join(os.tmpdir(), "codex-vsix-build-success-")));
   const distDir = path.join(buildTemp, "dist");
-  const currentCandidate = path.join(distDir, "codex-project-chat-exporter-vscode-0.2.32.vsix");
+  const currentCandidate = path.join(distDir, "codex-project-chat-exporter-vscode-0.2.33.vsix");
   await fsp.mkdir(distDir, { recursive: true });
   await fsp.writeFile(currentCandidate, "previous candidate", "utf8");
   const result = await buildVsix({
     distDir,
     archiveWriter: async ({ archivePath }) => fsp.writeFile(archivePath, "synthetic VSIX", "utf8"),
   });
-  assert.equal(path.basename(result.vsixPath), "codex-project-chat-exporter-vscode-0.2.32.vsix");
+  assert.equal(path.basename(result.vsixPath), "codex-project-chat-exporter-vscode-0.2.33.vsix");
   assert.equal(await fsp.readFile(result.vsixPath, "utf8"), "synthetic VSIX", "the exact canonical candidate may be replaced in a controlled publication step");
   assert.equal((await fsp.stat(result.vsixPath)).isFile(), true);
   assert.equal(await fsp.stat(result.stage).then(() => true, () => false), false, "successful builds must remove their stage directory");
@@ -407,7 +332,7 @@ const extensionPackage = JSON.parse(await fsp.readFile(path.resolve(path.dirname
   assert.match(infoMessage.message, /2 sessions across 1 project/);
   assert.match(infoMessage.message, new RegExp(outputDirectory.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")));
   assert.deepEqual(infoMessage.actions, ["Open HTML Index", "Open Export Folder"]);
-  assert.equal(fake.openDialogs[0].title, "Choose a base folder for a new Codex export subfolder");
+  assert.equal(fake.openDialogs[0].title, "Choose a base folder for a new export subfolder");
   assert.equal(fake.progressCalls[0].title, "Exporting Codex sessions");
   assert.equal(fake.progressCalls[0].cancellable, true);
   assert.ok(fake.output.includes(`Output directory: ${outputDirectory}`));
@@ -666,7 +591,7 @@ const extensionPackage = JSON.parse(await fsp.readFile(path.resolve(path.dirname
   assert.equal(lastOptions.scope, "project", "central quick pick should route Current Workspace to the project export");
   assert.equal(lastOptions.workspacePath, oneWorkspace);
   assert.equal(lastOptions.exportProfile, "complete");
-  assert.equal(fake.quickPicks.length, 3, "the central command should ask for scope, profile, and optional document formats");
+  assert.equal(fake.quickPicks.length, 4, "the central command should ask for source, scope, profile, and optional document formats");
   assert.deepEqual(lastOptions.documentFormats, [], "DOCX must remain opt-in");
   const diagnosticOutput = fake.output.filter((line) => line.startsWith("[DIAG] "));
   assert.match(diagnosticOutput[0], new RegExp(`Diagnostic build ${DIAGNOSTIC_BUILD_ID} \\| run_id export-\\d+ \\| command_start`), "the visible output must identify the diagnostic build and run immediately");
@@ -687,6 +612,7 @@ const extensionPackage = JSON.parse(await fsp.readFile(path.resolve(path.dirname
 {
   lastOptions = undefined;
   const fake = createFakeVscode({ config: { outputDirectory }, quickPickSelector: (items, options) => {
+    if (options?.placeHolder === "Choose a conversation source") return items[0];
     if (options?.placeHolder === "Choose what to export") return items.find((item) => item.label === "All Sessions");
     if (options?.placeHolder === "Choose an export profile") return items.find((item) => item.label === "Readable export");
     return items.find((item) => item.label === "Standard formats only");
@@ -702,6 +628,7 @@ const extensionPackage = JSON.parse(await fsp.readFile(path.resolve(path.dirname
 {
   lastOptions = undefined;
   const fake = createFakeVscode({ config: { outputDirectory }, quickPickSelector: (items, options) => {
+    if (options?.placeHolder === "Choose a conversation source") return items[0];
     if (options?.placeHolder === "Choose what to export") return items.find((item) => item.label === "All Sessions");
     if (options?.placeHolder === "Choose an export profile") return items.find((item) => item.label === "Source snapshots");
     return items.find((item) => item.label === "Standard formats only");
@@ -732,6 +659,7 @@ const extensionPackage = JSON.parse(await fsp.readFile(path.resolve(path.dirname
 {
   lastOptions = undefined;
   const fake = createFakeVscode({ config: { outputDirectory }, quickPickSelector: (items, options) => {
+    if (options?.placeHolder === "Choose a conversation source") return items[0];
     if (options?.placeHolder === "Choose what to export") return items.find((item) => item.label === "All Sessions");
     if (options?.placeHolder === "Choose an export profile") return items.find((item) => item.label === "Readable export");
     return items.find((item) => item.label === "Add DOCX");
@@ -746,6 +674,7 @@ const extensionPackage = JSON.parse(await fsp.readFile(path.resolve(path.dirname
 {
   lastOptions = undefined;
   const fake = createFakeVscode({ config: { outputDirectory }, quickPickSelector: (items, options) => {
+    if (options?.placeHolder === "Choose a conversation source") return items[0];
     if (options?.placeHolder === "Choose what to export") return items.find((item) => item.label === "All Sessions");
     if (options?.placeHolder === "Choose an export profile") return items.find((item) => item.label === "Readable export");
     return items.find((item) => item.label === "Add PDF");
@@ -770,7 +699,7 @@ const extensionPackage = JSON.parse(await fsp.readFile(path.resolve(path.dirname
 
 {
   let exportCalled = false;
-  const fake = createFakeVscode({ quickPickSelector: (items, options) => options?.placeHolder === "Choose what to export" ? items[0] : undefined, config: { diagnosticOutput: true } });
+  const fake = createFakeVscode({ quickPickSelector: (items, options) => ["Choose a conversation source", "Choose what to export"].includes(options?.placeHolder) ? items[0] : undefined, config: { diagnosticOutput: true } });
   const context = createContext(temp);
   const adapter = createExtensionAdapter(fake.vscode, { loadExporter: async () => ({ exportArchive: async () => { exportCalled = true; } }) });
   const activation = await adapter.activate(context);
@@ -783,7 +712,7 @@ const extensionPackage = JSON.parse(await fsp.readFile(path.resolve(path.dirname
 {
   let exportCalled = false;
   const fake = createFakeVscode({ quickPickSelector: (items, options) => {
-    if (options?.placeHolder === "Choose what to export") return items[0];
+    if (["Choose a conversation source", "Choose what to export"].includes(options?.placeHolder)) return items[0];
     if (options?.placeHolder === "Choose an export profile") return items[0];
     return undefined;
   }, config: { diagnosticOutput: true } });
@@ -952,7 +881,7 @@ const extensionPackage = JSON.parse(await fsp.readFile(path.resolve(path.dirname
   const adapter = createExtensionAdapter(fake.vscode, { loadExporter: async () => exporter });
   await adapter.activate(context);
   assert.equal(await adapter.openLatestArchive(context), false);
-  assert.match(fake.messages.at(-1).message, /No latest Codex export/);
+  assert.match(fake.messages.at(-1).message, /No latest export/);
   await adapter.exportAllSessions(context, "readable");
   const html = path.join(latestOutput, "index.html");
   assert.equal(await adapter.openLatestArchive(context), true);
@@ -1345,6 +1274,7 @@ for (const [sessionCount, sessionLabel] of [[1, "1 session"], [3, "3 sessions"]]
   let coreCalls = 0;
   const diagnostics = [];
   const fake = createFakeVscode({ config: { outputDirectory: bothOutput, diagnosticOutput: true }, quickPickSelector: (items, options) => {
+    if (options.placeHolder === "Choose a conversation source") return items.find(item => item.source === "codex");
     if (options.placeHolder === "Choose what to export") return items.find(item => item.scope === "all");
     if (options.placeHolder === "Choose an export profile") return items.find(item => item.profile === "readable");
     return items.find(item => item.label === "Add DOCX and PDF");
@@ -1477,6 +1407,7 @@ for (const [sessionCount, sessionLabel] of [[1, "1 session"], [3, "3 sessions"]]
     config: { codexHome: discoveryHome, outputDirectory: historyExportOutput, pathStyle: "readable", includeTools: false },
     warningSelector: (_message, actions) => actions.find((action) => action === "Export recorded sessions"),
     quickPickSelector: (items, options) => {
+      if (options.placeHolder === "Choose a conversation source") return items.find(item => item.source === "codex");
       if (options.placeHolder === "Choose what to export") return items.find(item => item.scope === "recorded-project");
       if (options.title === "Choose a project folder from Codex history") return items.find(item => item.detail.startsWith("2 stored path variants:"));
       if (options.placeHolder === "Choose an export profile") return items.find(item => item.profile === "readable");
@@ -1518,6 +1449,7 @@ for (const [sessionCount, sessionLabel] of [[1, "1 session"], [3, "3 sessions"]]
     const outputDirectory = path.join(temp, "two-segment-" + mode);
     const fake = createFakeVscode({ workspaceFolders: [folder(oneWorkspace)], config: { codexHome, outputDirectory },
       quickPickSelector(items, options) {
+        if (options.placeHolder === "Choose a conversation source") return items.find(item => item.source === "codex");
         if (options.placeHolder === "Choose what to export") return items.find(item => item.scope === (mode === "project" ? "project" : "recorded-project"));
         if (options.placeHolder === "Choose an export profile") {
           if (mode === "changed-parent") fs.writeFileSync(first, parent.replace("FIRST_SEGMENT", "OTHER_SEGMENT"));
@@ -1548,6 +1480,7 @@ for (const [sessionCount, sessionLabel] of [[1, "1 session"], [3, "3 sessions"]]
 {
   const multiOutput = path.join(temp, "multi-root-cancelled");
   const fake = createFakeVscode({ workspaceFolders: [folder(oneWorkspace), folder(twoWorkspace)], config: { outputDirectory: multiOutput }, quickPickSelector: (items, options) => {
+    if (options.placeHolder === "Choose a conversation source") return items.find(item => item.source === "codex");
     if (options.placeHolder === "Choose what to export") return items.find(item => item.scope === "project");
     if (options.placeHolder === "Choose the local workspace folder to export") return items.find(item => item.folder.uri.fsPath === twoWorkspace);
     if (options.placeHolder === "Choose an export profile") return undefined;
@@ -1771,7 +1704,7 @@ for (const destinationMode of ["empty", "configured"]) {
     config: { codexHome, outputDirectory: destinationMode === "configured" ? occupied : "" },
     openDialogSelector: () => { const target = destinations.shift(); return target ? [{ scheme: "file", fsPath: target }] : []; },
     errorMessageHandler: (_message, actions) => actions.includes(chooseFolder) ? action.promise : undefined,
-    quickPickSelector: items => items.find(item => item.scope === "all" || item.profile === "readable" || item.documentFormats?.length === 2),
+    quickPickSelector: items => items.find(item => item.source === "codex" || item.scope === "all" || item.profile === "readable" || item.documentFormats?.length === 2),
   });
   const configBytes = Buffer.from(JSON.stringify([...fake.config]));
   const context = createContext(temp);
@@ -1810,7 +1743,7 @@ for (const destinationMode of ["empty", "configured"]) {
   assert.ok(inventoryReads > 0, "inventory reads are observable once a usable base is selected");
   assert.equal(fake.openDialogs.length, pickerCount + 1);
   if (earlyRejection) {
-    assert.equal(selectionCount, 1, "only the scope menu precedes validation of a configured base");
+    assert.equal(selectionCount, 2, "only the source and scope menus precede validation of a configured base");
     assert.equal(calls[0].scope, "all");
   } else {
     assert.equal(fake.quickPicks.length, selectionCount, "retry preserves the chosen scope/profile/formats");
@@ -2097,6 +2030,7 @@ for (const mutation of ["swap-id", "workspace-swap", "swap-path", "replace-file"
     openDialogResult: [{ scheme: "file", fsPath: retry }],
     errorMessageHandler: (_message, actions) => actions.includes(chooseFolder) ? action.promise : undefined,
     quickPickSelector: (items, options) => {
+      if (options.placeHolder === "Choose a conversation source") return items.find(item => item.source === "codex");
       if (options.placeHolder === "Choose what to export") return items.find(item => item.scope === (mutation === "workspace-swap" ? "project" : "recorded-project"));
       if (options.placeHolder === "Choose an export profile") return items.find(item => item.profile === "readable");
       if (options.placeHolder === "Choose optional document formats") return items.find(item => item.documentFormats.length === 2);
@@ -2324,6 +2258,7 @@ for (const test of physicalCases) {
     errorMessageHandler: (_message, actions) => actions.includes(chooseFolder) ? action.promise : undefined,
     openDialogResult: [{ scheme: "file", fsPath: retry }],
     quickPickSelector: (items, options) => {
+      if (options.placeHolder === "Choose a conversation source") return items.find(item => item.source === "codex");
       if (options.placeHolder === "Choose what to export") return items.find(item => item.scope === scope);
       if (options.placeHolder === "Choose an export profile") return items.find(item => item.profile === "readable");
       return items[0];
@@ -2765,6 +2700,112 @@ for (const allow of [false, true]) {
   await adapter.activate(context);
   await adapter.exportCurrentWorkspace(context);
   assert.equal(confirmed, allow);
+}
+
+{
+  const claude = await import("../../../lib/claude-code-export.mjs");
+  const home = path.join(temp, "claude-picker-home");
+  const dir = path.join(home, "projects", "fixture");
+  await fsp.mkdir(dir, { recursive: true });
+  const sessionId = "aaaaaaaa-2222-4222-8222-222222222222";
+  const cwd = "/fixture/\uD800";
+  const file = path.join(dir, sessionId + ".jsonl");
+  const record = JSON.stringify({ type: "user", uuid: "prompt", cwd, sessionId, message: { role: "user", content: "private synthetic text" } }) + "\n";
+  await fsp.writeFile(file, record);
+  const base = path.join(temp, "claude-picker-output");
+  const another = path.join(temp, "claude-picker-alternate");
+  await fsp.mkdir(base);
+  const config = { claudeHome: home, outputDirectory: base };
+  async function setup(overrides = {}, runtime = claude) {
+    const fake = createFakeVscode({
+      config, workspaceFolders: [folder(oneWorkspace)],
+      quickPickSelector: items => items.find(item => item.source === "claude-code" || item.scope === "project") || items[0],
+      ...overrides,
+    });
+    const adapter = createExtensionAdapterCore(fake.vscode, { loadExporter: async (_, source) => {
+      assert.equal(source, "claude-code");
+      return runtime;
+    } });
+    const context = createContext();
+    await adapter.activate(context);
+    return { fake, context, run: () => fake.registered.get(COMMANDS.exportMenu)() };
+  }
+  for (const overrides of [
+    { quickPickSelector: () => undefined },
+    { cancelProgressImmediately: true },
+    { cancelProgressImmediately: true, quickPickSelector: items => items.find(item => item.source === "claude-code" || item.scope === "all") || items[0] },
+    { warningSelector: (_, actions) => actions.includes("Choose a recorded project") ? "Choose a recorded project" : undefined },
+  ]) {
+    const { run, context } = await setup(overrides);
+    assert.equal(await run(), undefined);
+    assert.equal(context.globalState.get(STATE_LAST_SUCCESS), undefined);
+    assert.deepEqual(await fsp.readdir(base), []);
+  }
+  for (const overrides of [{ isTrusted: false }, { remoteName: "ssh-remote" }, { configScopes: { claudeHome: { workspaceValue: home } } }]) {
+    const { run } = await setup(overrides, {});
+    await assert.rejects(run, /untrusted|Remote|User settings/);
+  }
+  const opts = await setup({ warningSelector: (_, actions) => actions.find(a => a === "All Claude Code sessions") });
+  assert.equal((await opts.run()).exportedSessionCount, 1);
+  const foldersAfterSuccess = await fsp.readdir(base);
+  assert.equal(foldersAfterSuccess.length, 1);
+  const changed = await setup({
+    warningSelector: (_, actions) => actions.includes("Choose a recorded project") ? "Choose a recorded project" : "Export recorded sessions",
+    quickPickSelector: async (items, { placeHolder }) => {
+      if (placeHolder === "Choose an export profile") await fsp.appendFile(file, "\n");
+      return items.find(item => item.source === "claude-code" || item.scope === "project") || items[0];
+    },
+  });
+  await assert.rejects(changed.run, { code: "RECORDED_PROJECT_INVENTORY_CHANGED" });
+  assert.deepEqual(await fsp.readdir(base), foldersAfterSuccess);
+
+  // The dialog retry can select a different base, never a different set of source bytes.
+  for (const mutate of [false, true]) {
+    let calls = 0;
+    const runtime = { ...claude, async exportClaudeCodeArchive(options) {
+      calls++;
+      if (calls === 1) {
+        return claude.exportClaudeCodeArchive({ ...options, onConfirmSources(hash) {
+          options.onConfirmSources(hash);
+          throw collision();
+        } });
+      }
+      return claude.exportClaudeCodeArchive(options);
+    } };
+    const { fake, context, run } = await setup({
+      quickPickSelector: items => items.find(item => item.source === "claude-code" || item.scope === "all") || items[0],
+      errorMessageHandler: (_, actions) => actions.includes(chooseFolder) ? chooseFolder : undefined,
+      openDialogSelector: async () => {
+        if (mutate) await fsp.appendFile(file, "\n");
+        return [{ scheme: "file", fsPath: another }];
+      },
+    }, runtime);
+    await run();
+    await waitFor(() => mutate ? fake.output.some(line => line.includes("RECORDED_PROJECT_INVENTORY_CHANGED")) : context.globalState.get(STATE_LAST_SUCCESS), "Claude retry");
+    assert.equal(calls, 2);
+    assert.equal((await fsp.readdir(another)).length, 1);
+  }
+  // Reserve occupied timestamps around this run, allowing a clock tick during the export.
+  const occupied = new Set();
+  const collisionBase = path.join(temp, "claude-occupied-base");
+  for (const offset of [-1, 0, 1, 2]) {
+    const time = new Date(Date.now() + offset * 1000);
+    const pad = n => String(n).padStart(2, "0");
+    const day = [time.getFullYear(), pad(time.getMonth() + 1), pad(time.getDate())].join("-");
+    const clock = [time.getHours(), time.getMinutes(), time.getSeconds()].map(pad).join("-");
+    const child = path.join(collisionBase, "Codex-Export_" + day + "_" + clock);
+    occupied.add(child);
+    await fsp.mkdir(child, { recursive: true });
+    await fsp.writeFile(path.join(child, "manifest.json"), "foreign manifest");
+  }
+  const fresh = await claude.exportClaudeCodeArchive({ claudeHome: home, outputDirectory: collisionBase, scope: "all", createExportSubdirectory: true });
+  assert.equal(occupied.has(fresh.outputDirectory), false);
+  for (const child of occupied) assert.equal(await fsp.readFile(path.join(child, "manifest.json"), "utf8"), "foreign manifest");
+  const late = path.join(dir, "aaaaaaaa-2222-4222-8222-333333333333.jsonl");
+  await fsp.writeFile(late, JSON.stringify({ note: "x".repeat(8192) }) + "\n" + record.replace(JSON.stringify(cwd), JSON.stringify("/too-late")));
+  const projects = await claude.listRoutableClaudeProjects({ claudeHome: home, maxRouteReadBytes: 1024 });
+  assert.deepEqual(projects.map(p => p.cwd), [cwd]);
+  await assert.rejects(() => claude.listRoutableClaudeProjects({ claudeHome: home, outputBase: dir }), { code: "OUTPUT_OVERLAPS_SOURCE" });
 }
 
 const after = await fsp.readFile(sourceFile, "utf8");
