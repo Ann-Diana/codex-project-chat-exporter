@@ -203,7 +203,19 @@ test("complete export keeps Raw byte-identical, separates sources and renders al
     assert.equal(assets.assets[0].uses.length, 2, "the same image is deduplicated across sessions");
 
     const html = await fs.readFile(result.htmlIndexPath, "utf8");
-    assert.ok(html.includes("Parser review") && !html.includes("<script"), "the HTML index escapes content and has no script");
+    assert.ok(html.includes("Parser review"));
+    assert.equal(html.split('title="Local Claude Code transcript">local</span>').length - 1, manifest.sessions.length);
+    assert.ok(manifest.sessions.every(row => row.storage === "Claude Code (local)"));
+    assert.ok(html.includes('id="filter" type="search"'));
+    assert.ok(html.includes("<th>Markdown</th><th>DOCX</th><th>PDF</th><th>Raw</th>"));
+    assert.ok(html.includes('<dt>Projects</dt><dd>2</dd>'));
+    assert.ok(html.includes('<dt>Unique assets</dt><dd>1</dd>'));
+    assert.ok(html.includes(`<img src="${assets.assets[0].path}"`));
+    for (const row of manifest.sessions) {
+      for (const rel of [row.markdown_file, row.docx_file, row.pdf_file, row.raw_export_file]) assert.ok(html.includes(`href="${rel}"`));
+    }
+    const mdIndex = await fs.readFile(result.markdownIndexPath, "utf8");
+    assert.ok(mdIndex.includes("| Markdown | DOCX | PDF | Raw |"));
 
     // A second export into the same folder is verified against the first manifest.
     const again = await exportClaudeCodeArchive({ claudeHome: home, outputDirectory: out, scope: "all", documentFormats: ["docx", "pdf"] });
@@ -221,6 +233,10 @@ test("tools, readable profile and project selection", async () => {
     await writeClaudeCodeFixture(home);
     const result = await exportClaudeCodeArchive({ claudeHome: home, outputDirectory: path.join(root, "readable"), scope: "project", project: ALPHA_CWD, exportProfile: "readable", includeTools: true });
     const manifest = JSON.parse(await fs.readFile(result.manifestPath, "utf8"));
+    const html = await fs.readFile(result.htmlIndexPath, "utf8");
+    assert.ok(html.includes("<th>Markdown</th>"));
+    for (const label of ["DOCX", "PDF", "Raw"]) assert.ok(!html.includes(`<th>${label}</th>`));
+    assert.ok(html.includes("Raw JSONL snapshots are not included"));
     assert.equal(manifest.canonical_representation_included, false);
     assert.deepEqual(manifest.sessions.map((row) => row.session_id), [LINEAR_SESSION_ID, REWIND_SESSION_ID], "only the selected project is exported and needs no suffix");
     assert.ok(manifest.sessions.every((row) => row.raw_export_file === "" && row.raw_copy_status === "NOT_INCLUDED"));
@@ -251,9 +267,13 @@ test("titles cannot break the Markdown index or inject markup", async () => {
     const title = String.raw`Pipe \| <b>bold</b> [link](https://example.test)`;
     await writeJsonl(path.join(home, "projects", "-work-alpha", `${LINEAR_SESSION_ID}.jsonl`), [...linearSession(), { type: "custom-title", customTitle: title, sessionId: LINEAR_SESSION_ID }]);
     const result = await exportClaudeCodeArchive({ claudeHome: home, outputDirectory: path.join(root, "out"), scope: "all" });
+    const html = await fs.readFile(result.htmlIndexPath, "utf8");
+    assert.ok(html.includes("&lt;b&gt;bold&lt;/b&gt;"));
+    assert.ok(!html.includes("<b>bold</b>"));
+    assert.equal(html.split("<script>").length - 1, 1, "only the built-in filter script is present");
     const index = await fs.readFile(path.join(root, "out", "index.md"), "utf8");
     const row = index.split("\n").find((line) => line.includes("Pipe"));
-    assert.equal(row.split("|").length, 8, "the title stays inside one table cell");
+    assert.equal(row.split("|").length, 7, "five cells including Markdown and Raw; the title stays inside one cell");
     assert.ok(!/[\\<>[\]]/.test(row.split("|")[2]), "backslashes and markup delimiters are encoded");
     assert.equal(decodeEntities(row.split("|")[2].trim()), title);
     const manifest = JSON.parse(await fs.readFile(result.manifestPath, "utf8"));
