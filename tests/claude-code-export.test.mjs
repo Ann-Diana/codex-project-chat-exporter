@@ -983,77 +983,109 @@ test("archive keys are unique even when a recorded ID looks like a derived key",
   }
 });
 
-test("project routing reads at most a fixed prefix of other transcripts and reports unassigned ones", async () => {
+test("project routing reads only a bounded prefix and counts every session without a working directory once", async () => {
   assert.equal(ROUTE_READ_LIMIT_BYTES, 16 * 1024 * 1024);
   const root = await tempRoot("claude-routing-");
   try {
     const home = path.join(root, "home");
     const projects = path.join(home, "projects");
     const budget = 256 * 1024;
+    const chunk = 64 * 1024;
     const padding = (id, index) => ({ type: "file-history-snapshot", messageId: `${id}-p${index}`, snapshot: { note: "p".repeat(300 * 1024) } });
     const late = (id, cwd) => [padding(id, 1), padding(id, 2), ...minimalSession(id, cwd)];
+    const short = (id) => [{ type: "user", uuid: `${id}-u`, parentUuid: null, sessionId: id, timestamp: "2026-12-04T09:00:00.000Z", message: { role: "user", content: "Short prompt without a working directory." } }];
     const ids = {
       alpha: "d1111111-1111-4111-8111-111111111111",
       alphaLate: "d2222222-2222-4222-8222-222222222222",
       sharedForeign: "d3333333-3333-4333-8333-333333333333",
-      noCwd: "d4444444-4444-4444-8444-444444444444",
-      lateForeign: "d5555555-5555-4555-8555-555555555555",
-      smallNoCwd: "d6666666-6666-4666-8666-666666666666",
+      bigNoCwd: "d4444444-4444-4444-8444-444444444444",
+      shortSame: "d5555555-5555-4555-8555-555555555555",
+      shortOther: "d6666666-6666-4666-8666-666666666666",
+      betaEarly: "d7777777-7777-4777-8777-777777777777",
     };
     const alphaFolder = path.join(projects, "-work-alpha");
     const otherFolder = path.join(projects, "-work-gamma");
+    // Control: the selected session records its working directory at once.
     await writeJsonl(path.join(alphaFolder, `${ids.alpha}.jsonl`), minimalSession(ids.alpha, ALPHA_CWD));
-    // Legitimate late working directory in the selected project's folder.
+    // A session that does belong to the selection, but records its working directory late.
     await writeJsonl(path.join(alphaFolder, `${ids.alphaLate}.jsonl`), late(ids.alphaLate, ALPHA_CWD));
-    // A late transcript of another project that shares the selected folder.
+    // Same storage folder: another project's late transcript and a large one without any working directory.
     await writeJsonl(path.join(alphaFolder, `${ids.sharedForeign}.jsonl`), late(ids.sharedForeign, BETA_CWD));
-    // Elsewhere: no working directory at all, a late one, and a small file without one.
-    await writeJsonl(path.join(otherFolder, `${ids.noCwd}.jsonl`), [padding(ids.noCwd, 1), padding(ids.noCwd, 2), padding(ids.noCwd, 3)]);
-    await writeJsonl(path.join(otherFolder, `${ids.lateForeign}.jsonl`), late(ids.lateForeign, BETA_CWD));
-    await writeJsonl(path.join(otherFolder, `${ids.smallNoCwd}.jsonl`), [{ type: "user", uuid: "s-u", parentUuid: null, sessionId: ids.smallNoCwd, message: { role: "user", content: "Small." } }]);
+    await writeJsonl(path.join(alphaFolder, `${ids.bigNoCwd}.jsonl`), [padding(ids.bigNoCwd, 1), padding(ids.bigNoCwd, 2), padding(ids.bigNoCwd, 3)]);
+    // Short transcripts without a working directory, in the same and in another folder.
+    await writeJsonl(path.join(alphaFolder, `${ids.shortSame}.jsonl`), short(ids.shortSame));
+    await writeJsonl(path.join(otherFolder, `${ids.shortOther}.jsonl`), short(ids.shortOther));
+    // Control: another project's working directory, recorded at once.
+    await writeJsonl(path.join(otherFolder, `${ids.betaEarly}.jsonl`), minimalSession(ids.betaEarly, BETA_CWD));
     const discovered = (await discoverClaudeCodeSessions(home)).sessions;
     const fileOf = (id) => discovered.find((entry) => entry.fileSessionId === id).file;
+    const sizeOf = async (id) => (await fs.stat(fileOf(id))).size;
     const before = await hashSources(discovered.map((entry) => entry.file));
+    const unassigned = [ids.alphaLate, ids.sharedForeign, ids.bigNoCwd, ids.shortSame, ids.shortOther];
 
-    // The route of one transcript: resolved, unresolved within the budget, or without any cwd.
+    // Routes of single transcripts.
     const route = (id) => readClaudeCodeSessionRoute(discovered.find((entry) => entry.fileSessionId === id), { maxReadBytes: budget });
-    assert.deepEqual([(await route(ids.alpha)).cwd, (await route(ids.alpha)).routeUnresolved], [ALPHA_CWD, false]);
-    assert.equal((await route(ids.noCwd)).routeUnresolved, true);
-    assert.equal((await route(ids.lateForeign)).routeUnresolved, true);
-    assert.deepEqual([(await route(ids.smallNoCwd)).cwd, (await route(ids.smallNoCwd)).routeUnresolved], ["", false]);
+    assert.deepEqual(await route(ids.alpha), { ...discovered.find((entry) => entry.fileSessionId === ids.alpha), cwd: ALPHA_CWD, routeUnresolved: false });
+    for (const id of [ids.alphaLate, ids.sharedForeign, ids.bigNoCwd]) assert.equal((await route(id)).routeUnresolved, true, id);
+    for (const id of [ids.shortSame, ids.shortOther]) assert.deepEqual([(await route(id)).cwd, (await route(id)).routeUnresolved], ["", false], id);
     await assert.rejects(readClaudeCodeSessionRoute(discovered[0], { maxReadBytes: ROUTE_READ_LIMIT_BYTES + 1 }), RangeError);
     // The shared reader's read budget is optional, validated and streaming-only.
     await assert.rejects(streamSessionRecords(fileOf(ids.alpha), { maxSourceBytes: 0 }).next(), RangeError);
     await assert.rejects(streamSessionRecords(fileOf(ids.alpha), { maxSourceBytes: 1, implementation: "legacy-reference" }).next(), TypeError);
-    await assert.rejects(async () => { for await (const _ of streamSessionRecords(fileOf(ids.noCwd), { maxSourceBytes: budget })); }, { code: "SESSION_READ_LIMIT" });
+    await assert.rejects(async () => { for await (const _ of streamSessionRecords(fileOf(ids.bigNoCwd), { maxSourceBytes: budget })); }, { code: "SESSION_READ_LIMIT" });
 
     const out = path.join(root, "out");
     const { result, reads } = await withSourceReads(projects, () => exportClaudeCodeArchive({ claudeHome: home, outputDirectory: out, scope: "project", project: ALPHA_CWD, maxRouteReadBytes: budget }));
     assert.ifError(result.error);
-    assert.deepEqual(result.value.rows.map((row) => row.source_session_id).sort(), [ids.alpha, ids.alphaLate].sort(), "the late session of the selected folder is exported");
-    assert.equal(result.value.sessionsNotRouted, 2);
-    for (const id of [ids.noCwd, ids.lateForeign]) {
-      const bytes = reads.filter((read) => normalizeForCompare(read.file) === normalizeForCompare(fileOf(id)) && read.stream).map((read) => read.stream.bytesRead);
-      const size = (await fs.stat(fileOf(id))).size;
-      assert.ok(bytes.length === 1 && bytes[0] <= budget + 64 * 1024 && bytes[0] < size, `${id} is read only within the budget (${bytes.join(",")} of ${size} bytes)`);
+    assert.deepEqual(result.value.rows.map((row) => row.source_session_id), [ids.alpha], "only the early matching session is exported");
+    const readsOf = (id) => reads.filter((read) => normalizeForCompare(read.file) === normalizeForCompare(fileOf(id)));
+    // Every session without a working directory is read once: no second content pass, no full hash read.
+    for (const id of unassigned) {
+      const own = readsOf(id);
+      assert.equal(own.length, 1, `${id} is read exactly once`);
+      const limit = Math.min(await sizeOf(id), budget + chunk);
+      assert.ok(own[0].stream && own[0].stream.bytesRead <= limit, `${id} is read within the budget (${own[0].stream?.bytesRead} bytes)`);
     }
+    for (const id of [ids.alphaLate, ids.sharedForeign, ids.bigNoCwd]) assert.ok(readsOf(id)[0].stream.bytesRead < await sizeOf(id), `${id} is not read to its end`);
+    // Control: another project's early working directory is routed once and not counted.
+    assert.equal(readsOf(ids.betaEarly).length, 1);
+    assert.ok(readsOf(ids.alpha).length > 1, "the selected session is read completely");
+
+    // Manifest, result and README carry the same count and name no unassigned session.
     const manifestText = await fs.readFile(result.value.manifestPath, "utf8");
-    assert.equal(JSON.parse(manifestText).sessions_not_routed, 2);
-    for (const hidden of [ids.noCwd, ids.lateForeign, ids.sharedForeign, ids.smallNoCwd, "-work-gamma", BETA_CWD]) assert.ok(!manifestText.includes(JSON.stringify(hidden).slice(1, -1)), `${hidden} is not named`);
-    assert.match(await fs.readFile(path.join(out, "README.txt"), "utf8"), /Transcripts not assigned to a project: 2 \(no working directory in their first 16 MiB/);
+    const readme = await fs.readFile(path.join(out, "README.txt"), "utf8");
+    assert.equal(result.value.sessionsNotRouted, unassigned.length);
+    assert.equal(JSON.parse(manifestText).sessions_not_routed, unassigned.length);
+    assert.match(readme, new RegExp(`Transcripts not assigned to a project: ${unassigned.length} \\(no working directory recorded within their first 16 MiB`));
+    const outputText = [manifestText, readme, await fs.readFile(path.join(out, "index.md"), "utf8"), await fs.readFile(path.join(out, "index.html"), "utf8")].join("\n");
+    for (const hidden of [...unassigned, ids.betaEarly, "-work-gamma", BETA_CWD]) assert.ok(!outputText.includes(JSON.stringify(hidden).slice(1, -1)) && !outputText.includes(hidden), `${hidden} is not named`);
 
-    // A selection without any routed session names how many were not assigned.
-    const none = path.join(root, "none");
-    await assert.rejects(exportClaudeCodeArchive({ claudeHome: home, outputDirectory: none, scope: "project", project: path.resolve("/work/unknown"), maxRouteReadBytes: budget }), (error) => error.code === "NO_PROJECT_MATCH" && /4 transcript\(s\) record no working directory/.test(error.message));
-    await assert.rejects(fs.access(none));
-
-    // Controls: with the default budget every working directory is found; --all reads everything.
-    const full = await exportClaudeCodeArchive({ claudeHome: home, outputDirectory: path.join(root, "full"), scope: "project", project: ALPHA_CWD });
-    assert.equal(full.sessionsNotRouted, 0);
-    assert.equal(full.exportedSessionCount, 2);
+    // --all processes every session completely and counts nothing as unassigned.
     const all = await exportClaudeCodeArchive({ claudeHome: home, outputDirectory: path.join(root, "all"), scope: "all", maxRouteReadBytes: budget });
-    assert.equal(all.exportedSessionCount, 6);
+    assert.equal(all.exportedSessionCount, 7);
     assert.equal(all.sessionsNotRouted, 0);
+    assert.equal(JSON.parse(await fs.readFile(all.manifestPath, "utf8")).sessions_not_routed, 0);
+    const alphaLateRow = all.rows.find((row) => row.source_session_id === ids.alphaLate);
+    assert.deepEqual(alphaLateRow.project_paths, [ALPHA_CWD]);
+    assert.deepEqual(await fs.readFile(path.join(root, "all", alphaLateRow.raw_export_file)), await fs.readFile(fileOf(ids.alphaLate)), "the late session is complete in --all");
+
+    // No project match: the hint counts the unassigned sessions; an own new
+    // folder is removed, an existing one is kept.
+    const unknown = path.resolve("/work/unknown");
+    const hint = new RegExp(`${unassigned.length} transcript\\(s\\) record no working directory within their first 16 MiB`);
+    const none = path.join(root, "none");
+    await assert.rejects(exportClaudeCodeArchive({ claudeHome: home, outputDirectory: none, scope: "project", project: unknown, maxRouteReadBytes: budget }), (error) => error.code === "NO_PROJECT_MATCH" && hint.test(error.message));
+    await assert.rejects(fs.access(none));
+    const existing = path.join(root, "existing");
+    await fs.mkdir(existing);
+    await fs.writeFile(path.join(existing, "keep.txt"), "synthetic\n");
+    await assert.rejects(exportClaudeCodeArchive({ claudeHome: home, outputDirectory: existing, scope: "project", project: unknown, maxRouteReadBytes: budget }), (error) => error.code === "NO_PROJECT_MATCH" && hint.test(error.message));
+    assert.deepEqual(await fs.readdir(existing), ["keep.txt"]);
+
+    // With the default budget the late working directories are found; only the short transcripts stay unassigned.
+    const full = await exportClaudeCodeArchive({ claudeHome: home, outputDirectory: path.join(root, "full"), scope: "project", project: ALPHA_CWD });
+    assert.deepEqual(full.rows.map((row) => row.source_session_id).sort(), [ids.alpha, ids.alphaLate].sort());
+    assert.equal(full.sessionsNotRouted, 3);
     assert.deepEqual(await hashSources(discovered.map((entry) => entry.file)), before);
   } finally {
     await fs.rm(root, { recursive: true, force: true });
