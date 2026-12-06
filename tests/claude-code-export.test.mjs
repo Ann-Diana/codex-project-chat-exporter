@@ -1885,3 +1885,43 @@ test("unpaired surrogates are escaped losslessly and stay apart from U+FFFD", as
     await fs.rm(root, { recursive: true, force: true });
   }
 });
+
+test("the documented handoff passes the parsed cwd from --list --json to --project", async () => {
+  const root = await tempRoot("claude-list-handoff-");
+  try {
+    const home = path.join(root, "home");
+    const realBreak = `/work/a${LF}b`;
+    const literalEscape = `/work/a${BS}u000Ab`;
+    const ids = { [realBreak]: "e9111111-1111-4111-8111-111111111111", [literalEscape]: "e9222222-2222-4222-8222-222222222222" };
+    for (const [index, cwd] of [realBreak, literalEscape].entries()) await writeJsonl(path.join(home, "projects", `-work-${index}`, `${ids[cwd]}.jsonl`), minimalSession(ids[cwd], cwd));
+
+    // Parse --list --json and choose each entry deliberately by its cwd.
+    const listed = await runCli(["--claude-home", home, "--list", "--json"]);
+    assert.equal(listed.code, 0, listed.stderr);
+    const projects = JSON.parse(listed.stdout).projects;
+    assert.equal(projects.length, 2);
+    for (const wanted of [realBreak, literalEscape]) {
+      const [entry] = projects.filter((project) => project.cwd === wanted);
+      const out = path.join(root, `out-${ids[wanted]}`);
+      const exported = await runCli(["--claude-home", home, "--project", entry.cwd, "--out", out, "--profile", "readable", "--json"]);
+      assert.equal(exported.code, 0, exported.stderr);
+      assert.equal(JSON.parse(exported.stdout).exportedSessionCount, 1);
+      const sessions = JSON.parse(await fs.readFile(path.join(out, "manifest.json"), "utf8")).sessions;
+      assert.deepEqual(sessions.map((session) => [session.source_session_id, session.project_paths]), [[ids[wanted], [wanted]]], "only the chosen project is exported");
+    }
+
+    // What the guide warns against: the text display of the real line break
+    // names the other project, and the unparsed JSON literal names none.
+    const display = (await runCli(["--claude-home", home, "--list"])).stdout.split(LF).filter(Boolean).map((line) => line.split(TAB)[2]);
+    assert.ok(display.includes(`/work/a${BS}u000Ab`));
+    const copied = await runCli(["--claude-home", home, "--project", `/work/a${BS}u000Ab`, "--out", path.join(root, "out-copied"), "--profile", "readable", "--json"]);
+    assert.equal(copied.code, 0, copied.stderr);
+    assert.deepEqual(JSON.parse(await fs.readFile(path.join(root, "out-copied", "manifest.json"), "utf8")).sessions.map((session) => session.source_session_id), [ids[literalEscape]]);
+    const literal = JSON.stringify(realBreak).slice(1, -1);
+    const unparsed = await runCli(["--claude-home", home, "--project", literal, "--out", path.join(root, "out-literal")]);
+    assert.equal(unparsed.code, 1);
+    assert.match(unparsed.stderr, /^NO_PROJECT_MATCH: /);
+  } finally {
+    await fs.rm(root, { recursive: true, force: true });
+  }
+});

@@ -112,6 +112,9 @@ Options:
   --json                  Print one JSON result object
   --help                  Show this help
 
+--list prints a masked display for reading. To choose a project for --project,
+parse the output of --list --json and pass the chosen entry's cwd value unchanged.
+
 Source transcripts are opened read-only. The Raw JSONL snapshot is the canonical copy;
 Markdown, HTML, DOCX and PDF are derived reading views.`);
 }
