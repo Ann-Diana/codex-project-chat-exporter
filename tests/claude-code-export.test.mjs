@@ -15,6 +15,7 @@ import {
   MAX_INVENTORY_METADATA_BYTES,
   MAX_MESSAGE_TEXT_BYTES,
   MAX_RECORDED_KEY_LENGTH,
+  OMISSION_LIMITS,
   PROMPT_PARENT_LIMITS,
   archiveKeyBase,
   assignArchiveKeys,
@@ -28,7 +29,8 @@ import {
   scanSessionForReading,
   writeChunk,
 } from "../lib/claude-code-export.mjs";
-import { ROUTE_READ_LIMIT_BYTES, SESSION_METADATA_LIMITS, claudeProjectIdentity, compareTimestamps, discoverClaudeCodeSessions, projectClaudeCodeRecord, readClaudeCodeSessionMeta, readClaudeCodeSessionRoute, splitRuntimeContext } from "../lib/claude-code-source.mjs";
+import { displayField, formatProjectLine } from "../bin/export-claude-code-chats.mjs";
+import { DISCOVERY_BYTES_PER_ENTRY, DISCOVERY_LIMITS, ROUTE_READ_LIMIT_BYTES, SESSION_METADATA_LIMITS, claudeProjectIdentity, compareTimestamps, discoverClaudeCodeSessions, discoveryEntryBytes, projectClaudeCodeRecord, readClaudeCodeSessionMeta, readClaudeCodeSessionRoute, splitRuntimeContext } from "../lib/claude-code-source.mjs";
 import { createSourceProtection } from "../lib/path-safety.mjs";
 import { streamSessionRecords } from "../lib/session-record-reader.mjs";
 import {
@@ -1293,6 +1295,303 @@ test("pilot CLI reports usage errors and exports with JSON output", async () => 
     const summary = JSON.parse(stdout);
     assert.equal(summary.exportedSessionCount, 3);
     assert.deepEqual(summary.formats, { raw: true, markdown: true, html: true, docx: false, pdf: true, attachments: true });
+  } finally {
+    await fs.rm(root, { recursive: true, force: true });
+  }
+});
+
+test("discovery keeps only budgeted entries and lists each folder one entry at a time", async () => {
+  const root = await tempRoot("claude-discovery-");
+  try {
+    const home = path.join(root, "home");
+    const projects = path.join(home, "projects");
+    const folder = path.join(projects, "-work-alpha");
+    const id = "e1111111-1111-4111-8111-111111111111";
+    await writeJsonl(path.join(folder, `${id}.jsonl`), minimalSession(id, ALPHA_CWD));
+    // A companion folder with many files: they are counted, never kept.
+    await fs.mkdir(path.join(folder, id, "tool-results"), { recursive: true });
+    for (let index = 0; index < 40; index += 1) await fs.writeFile(path.join(folder, id, "tool-results", `r-${index}.txt`), "x\n");
+    // Skipped sources, including a long name with multibyte characters.
+    const skippedNames = Array.from({ length: 60 }, (_, index) => `${id}.orphaned-${String(index).padStart(2, "0")}.jsonl`);
+    skippedNames.push(`${"\u00e4".repeat(60)}-${String.fromCodePoint(0x1f600).repeat(20)}.jsonl`);
+    for (const name of skippedNames) await fs.writeFile(path.join(folder, name), "{}\n");
+    // Unrelated files are listed but not kept.
+    for (let index = 0; index < 30; index += 1) await fs.writeFile(path.join(folder, `note-${index}.txt`), "x\n");
+    const folderSize = 1 + 1 + skippedNames.length + 30;
+
+    const kept = [folder, path.join(folder, `${id}.jsonl`), path.join(folder, id), ...skippedNames.map((name) => path.join(folder, name))];
+    const keptBytes = kept.reduce((total, entry) => total + discoveryEntryBytes(entry), 0);
+    assert.equal(discoveryEntryBytes(skippedNames.at(-1)), DISCOVERY_BYTES_PER_ENTRY + 120 + 1 + 80 + 6, "names count by their UTF-8 length (207 bytes, within the 255-byte name limit of common filesystems)");
+
+    // A normal inventory: complete, deterministic and with exact companion counts.
+    const normal = await discoverClaudeCodeSessions(home);
+    assert.equal(normal.sessions.length, 1);
+    assert.equal(normal.sessions[0].spilledToolResults, 40);
+    assert.deepEqual(normal.skipped.map((entry) => path.basename(entry.path)), [...skippedNames].sort((left, right) => left < right ? -1 : left > right ? 1 : 0));
+    assert.deepEqual(await discoverClaudeCodeSessions(home), normal);
+    // Exactly at both limits the inventory is the same; one entry or one byte less stops it.
+    assert.deepEqual(await discoverClaudeCodeSessions(home, { limits: { maxEntries: kept.length, maxBytes: keptBytes } }), normal);
+    await assert.rejects(discoverClaudeCodeSessions(home, { limits: { maxEntries: kept.length - 1 } }), { code: "DISCOVERY_LIMIT" });
+    await assert.rejects(discoverClaudeCodeSessions(home, { limits: { maxBytes: keptBytes - 1 } }), { code: "DISCOVERY_LIMIT" });
+    for (const limits of [{ maxEntries: 0 }, { maxEntries: DISCOVERY_LIMITS.maxEntries + 1 }, { maxBytes: 1.5 }, null]) {
+      await assert.rejects(discoverClaudeCodeSessions(home, { limits }), RangeError);
+    }
+
+    // With a small budget the folder is not collected first: the listing
+    // stops at the first entry beyond the budget.
+    const listed = new Map();
+    let readdirCalls = 0;
+    const originalOpendir = fs.opendir;
+    const originalReaddir = fs.readdir;
+    const opendirSpy = mock.method(fs, "opendir", async function (directory, ...rest) {
+      const handle = await originalOpendir.call(this, directory, ...rest);
+      const key = path.relative(projects, directory) || ".";
+      listed.set(key, 0);
+      return {
+        async *[Symbol.asyncIterator]() {
+          for await (const entry of handle) {
+            listed.set(key, listed.get(key) + 1);
+            yield entry;
+          }
+        },
+      };
+    });
+    const readdirSpy = mock.method(fs, "readdir", function (...args) {
+      readdirCalls += 1;
+      return originalReaddir.apply(this, args);
+    });
+    try {
+      await assert.rejects(discoverClaudeCodeSessions(home, { limits: { maxEntries: 10 } }), (error) => error.code === "DISCOVERY_LIMIT" && /Nothing was exported or shortened/.test(error.message));
+      const listedInFolder = listed.get("-work-alpha");
+      assert.ok(listedInFolder >= 10 && listedInFolder < folderSize, `the folder listing stopped early (${listedInFolder} of ${folderSize})`);
+      assert.equal(listed.has(path.join("-work-alpha", id, "tool-results")), false, "no companion folder is listed after the stop");
+      // The companion files are listed one at a time as well.
+      listed.clear();
+      await discoverClaudeCodeSessions(home);
+      assert.equal(listed.get(path.join("-work-alpha", id, "tool-results")), 40);
+      assert.equal(readdirCalls, 0, "no folder is read as a whole");
+      // Abort while a folder is listed.
+      const controller = new AbortController();
+      let seen = 0;
+      opendirSpy.mock.mockImplementation(async function (directory, ...rest) {
+        const handle = await originalOpendir.call(this, directory, ...rest);
+        return { async *[Symbol.asyncIterator]() { for await (const entry of handle) { if ((seen += 1) === 3) controller.abort(); yield entry; } } };
+      });
+      await assert.rejects(discoverClaudeCodeSessions(home, { abortSignal: controller.signal }), { code: "EXPORT_CANCELLED" });
+    } finally {
+      opendirSpy.mock.restore();
+      readdirSpy.mock.restore();
+    }
+
+    // Export and listing stop before any transcript is read or any folder is created.
+    const out = path.join(root, "out");
+    const { result, reads } = await withSourceReads(projects, () => exportClaudeCodeArchive({ claudeHome: home, outputDirectory: out, scope: "all", discoveryLimits: { maxEntries: 10 } }));
+    assert.equal(result.error?.code, "DISCOVERY_LIMIT");
+    assert.deepEqual(reads, []);
+    await assert.rejects(fs.access(out));
+    await assert.rejects(listClaudeCodeProjects({ claudeHome: home, discoveryLimits: { maxBytes: keptBytes - 1 } }), { code: "DISCOVERY_LIMIT" });
+    await assert.rejects(exportClaudeCodeArchive({ claudeHome: home, outputDirectory: out, scope: "all", discoveryLimits: { maxEntries: -1 } }), RangeError);
+    const complete = await exportClaudeCodeArchive({ claudeHome: home, outputDirectory: out, scope: "all", discoveryLimits: { maxEntries: kept.length, maxBytes: keptBytes } });
+    assert.equal(complete.exportedSessionCount, 1);
+    assert.equal(JSON.parse(await fs.readFile(complete.manifestPath, "utf8")).skipped_sources.length, skippedNames.length);
+  } finally {
+    await fs.rm(root, { recursive: true, force: true });
+  }
+});
+
+test("the reading view counts a bounded set of omitted kinds with exact frequencies", async () => {
+  const root = await tempRoot("claude-omissions-");
+  try {
+    const home = path.join(root, "home");
+    const kinds = (count) => Array.from({ length: count }, (_, index) => ({ type: `kind-${String(index).padStart(4, "0")}`, uuid: `k${index}` }));
+    const ids = { within: "e2111111-1111-4111-8111-111111111111", over: "e2222222-2222-4222-8222-222222222222", many: "e2333333-3333-4333-8333-333333333333" };
+    const repeated = Array.from({ length: 500 }, (_, index) => ({ type: "kind-0000", uuid: `r${index}` }));
+    const sessionWith = (id, extra) => [...minimalSession(id, ALPHA_CWD), ...extra];
+    const write = async (id, records) => {
+      const homeFor = path.join(root, id);
+      await writeJsonl(path.join(homeFor, "projects", "-work-alpha", `${id}.jsonl`), records);
+      return homeFor;
+    };
+    const withinHome = await write(ids.within, sessionWith(ids.within, [...kinds(8), ...repeated]));
+    const overHome = await write(ids.over, sessionWith(ids.over, kinds(9)));
+    const manyHome = await write(ids.many, sessionWith(ids.many, kinds(OMISSION_LIMITS.maxCategories * 2)));
+
+    // At the limit: every kind with its exact count.
+    const within = await exportClaudeCodeArchive({ claudeHome: withinHome, outputDirectory: path.join(root, "within"), scope: "all", omissionLimits: { maxCategories: 8 } });
+    const omissions = JSON.parse(await fs.readFile(within.manifestPath, "utf8")).sessions[0].reading_view_omissions;
+    assert.equal(Object.keys(omissions).length, 8);
+    assert.equal(omissions["record:kind-0000"], 501);
+    for (let index = 1; index < 8; index += 1) assert.equal(omissions[`record:kind-${String(index).padStart(4, "0")}`], 1);
+
+    // Beyond the limit, and with many kinds under the default limit, the
+    // export stops through the incomplete-generation path.
+    for (const [homeFor, out, options] of [[overHome, "over", { omissionLimits: { maxCategories: 8 } }], [manyHome, "many", {}]]) {
+      const sources = (await discoverClaudeCodeSessions(homeFor)).sessions.map((entry) => entry.file);
+      const before = await hashSources(sources);
+      const target = path.join(root, out);
+      await assert.rejects(exportClaudeCodeArchive({ claudeHome: homeFor, outputDirectory: target, scope: "all", ...options }), (error) => error.code === "OMISSION_CATEGORY_LIMIT" && /Nothing was merged or dropped/.test(error.message));
+      const entries = await fs.readdir(target);
+      assert.ok(entries.includes("EXPORT_INCOMPLETE.txt"), entries.join(","));
+      assert.ok(!entries.includes("manifest.json") && !entries.includes(".codex-export.lock"), entries.join(","));
+      assert.deepEqual(await hashSources(sources), before, "sources are unchanged");
+    }
+    // Invalid limits are refused before any folder is created.
+    for (const omissionLimits of [{ maxCategories: 0 }, { maxCategories: OMISSION_LIMITS.maxCategories + 1 }, null]) {
+      const target = path.join(root, "invalid");
+      await assert.rejects(exportClaudeCodeArchive({ claudeHome: withinHome, outputDirectory: target, scope: "all", omissionLimits }), RangeError);
+      await assert.rejects(fs.access(target));
+    }
+  } finally {
+    await fs.rm(root, { recursive: true, force: true });
+  }
+});
+
+test("the --list text shows control characters of recorded values visibly, --json keeps them", async () => {
+  const root = await tempRoot("claude-list-display-");
+  try {
+    const home = path.join(root, "home");
+    const char = (code) => String.fromCharCode(code);
+    const [LF, CR, TAB, ESC, BEL] = [10, 13, 9, 27, 7].map(char);
+    const cwds = {
+      newline: `/work/evil${LF}9${TAB}2026-01-01T00:00:00.000Z${TAB}/work/fake`,
+      carriage: `/work/carriage${CR}/work/over`,
+      tab: `/work/a${TAB}b`,
+      ansi: `/work/ansi${ESC}[2J${ESC}]0;title${BEL}${ESC}[31mred`,
+      windows: "C:\\Work\\App",
+    };
+    const ids = ["e3111111-1111-4111-8111-111111111111", "e3222222-2222-4222-8222-222222222222", "e3333333-3333-4333-8333-333333333333", "e3444444-4444-4444-8444-444444444444", "e3555555-5555-4555-8555-555555555555"];
+    const entries = Object.entries(cwds);
+    for (const [index, [, cwd]] of entries.entries()) await writeJsonl(path.join(home, "projects", `-work-${index}`, `${ids[index]}.jsonl`), minimalSession(ids[index], cwd));
+    const cli = path.resolve("bin/export-claude-code-chats.mjs");
+
+    const { stdout } = await execute(process.execPath, [cli, "--claude-home", home, "--list"]);
+    const lines = stdout.split("\n").filter(Boolean);
+    assert.equal(lines.length, entries.length, "one line per project");
+    for (const line of lines) assert.equal(line.split("\t").length, 3, `three columns: ${JSON.stringify(line)}`);
+    assert.ok(!/[\u0000-\u0008\u000b-\u001f\u007f]/.test(stdout), "no control character but the line ends and column tabs");
+    const shown = lines.map((line) => line.split("\t")[2]);
+    assert.ok(shown.includes("/work/evil\\u000A9\\u00092026-01-01T00:00:00.000Z\\u0009/work/fake"));
+    assert.ok(shown.includes("/work/carriage\\u000D/work/over"));
+    assert.ok(shown.includes("/work/a\\u0009b"));
+    assert.ok(shown.includes("/work/ansi\\u001B[2J\\u001B]0;title\\u0007\\u001B[31mred"));
+    assert.ok(shown.includes("C:\\Work\\App"), "backslashes of ordinary paths are kept");
+
+    // --json and the returned values keep the original text.
+    const parsed = JSON.parse((await execute(process.execPath, [cli, "--claude-home", home, "--list", "--json"])).stdout);
+    assert.deepEqual(parsed.projects.map((project) => project.cwd).sort(), Object.values(cwds).sort());
+    const listed = await listClaudeCodeProjects({ claudeHome: home });
+    assert.deepEqual(listed.projects.map((project) => project.cwd).sort(), Object.values(cwds).sort());
+    // The original value still selects its project.
+    const selected = await exportClaudeCodeArchive({ claudeHome: home, outputDirectory: path.join(root, "out"), scope: "project", project: cwds.newline });
+    assert.deepEqual(selected.rows.map((row) => row.project_paths), [[cwds.newline]]);
+
+    // Storage folder names shown for projects without a working directory.
+    assert.equal(formatProjectLine({ sessions: 2, latestTimestamp: "", cwd: "", projectStorageDirs: [`a${LF}b`, `c${ESC}[0m`, "\u00e4-ok"] }), "2\t\t(unknown) a\\u000Ab, c\\u001B[0m, \u00e4-ok");
+    assert.equal(displayField(`x${char(0x9b)}y${char(0x2028)}z${char(0x202e)}`), "x\\u009By\\u2028z\\u202E");
+  } finally {
+    await fs.rm(root, { recursive: true, force: true });
+  }
+});
+
+function paddingLines(totalBytes, tag) {
+  // Metadata records of exactly totalBytes bytes, each at most 4 MiB.
+  const lines = [];
+  let remaining = totalBytes;
+  for (let index = 0; remaining > 0; index += 1) {
+    const empty = `${JSON.stringify({ type: "file-history-snapshot", messageId: `${tag}-${index}`, snapshot: { note: "" } })}\n`.length;
+    const size = remaining - 4 * 1024 * 1024 > empty ? 4 * 1024 * 1024 : remaining;
+    lines.push(`${JSON.stringify({ type: "file-history-snapshot", messageId: `${tag}-${index}`, snapshot: { note: "p".repeat(size - empty) } })}\n`);
+    remaining -= size;
+  }
+  return lines.join("");
+}
+
+test("the routing budget reads every record whose line ends within it", async () => {
+  const root = await tempRoot("claude-route-budget-");
+  try {
+    const dir = path.join(root, "files");
+    await fs.mkdir(dir);
+    const write = async (name, text) => {
+      const file = path.join(dir, name);
+      await fs.writeFile(file, text);
+      return { file };
+    };
+    const route = async (entry, maxReadBytes) => {
+      const { cwd, routeUnresolved } = await readClaudeCodeSessionRoute(entry, maxReadBytes === undefined ? {} : { maxReadBytes });
+      return [cwd, routeUnresolved];
+    };
+    const line = (value) => `${JSON.stringify(value)}\n`;
+
+    // The scan's case: a 70-byte first record inside one larger read chunk.
+    const first = line({ type: "user", uuid: "u1", cwd: "/w/alpha", message: { content: "" } });
+    assert.equal(first.length, 70);
+    const tail = line({ type: "user", uuid: "u2", message: { content: "x".repeat(5113 - 70 - 53) } });
+    const scanCase = await write("scan.jsonl", first + tail);
+    assert.equal((await fs.stat(scanCase.file)).size, 5113);
+    assert.deepEqual(await route(scanCase, 4000), ["/w/alpha", false]);
+    // Just before, on and after the end of the record (its line break).
+    assert.deepEqual(await route(scanCase, 68), ["", true]);
+    assert.deepEqual(await route(scanCase, 69), ["", true], "a record whose line break lies beyond the budget is not read");
+    assert.deepEqual(await route(scanCase, 70), ["/w/alpha", false]);
+    assert.deepEqual(await route(scanCase, 71), ["/w/alpha", false]);
+
+    // A budget ending inside a multibyte character is a read limit, not broken JSON or UTF-8.
+    const multibyte = line({ type: "user", uuid: "m1", cwd: "/w/\u00e4\u00f6\u00fc-\u6f22\u5b57" });
+    const cut = Buffer.byteLength(multibyte.slice(0, multibyte.indexOf("\u00f6"))) + 1;
+    const multibyteCase = await write("multibyte.jsonl", multibyte + tail);
+    assert.deepEqual(await route(multibyteCase, cut), ["", true]);
+    assert.deepEqual(await route(multibyteCase, Buffer.byteLength(multibyte)), ["/w/\u00e4\u00f6\u00fc-\u6f22\u5b57", false]);
+    const plain = line({ type: "user", uuid: "p1", message: { content: "\u00e4\u00f6\u00fc ohne Arbeitsverzeichnis" } });
+    const secondCut = await write("second-cut.jsonl", plain + multibyte);
+    const records = [];
+    await assert.rejects(async () => {
+      for await (const record of streamSessionRecords(secondCut.file, { maxSourceBytes: Buffer.byteLength(plain) + cut })) records.push(record.recordNumber);
+    }, (error) => error.code === "SESSION_READ_LIMIT" && error.recordNumber === 2);
+    assert.deepEqual(records, [1], "the complete first record is read before the limit");
+    await assert.rejects(async () => {
+      for await (const _ of streamSessionRecords(multibyteCase.file, { maxSourceBytes: cut }));
+    }, { code: "SESSION_READ_LIMIT" });
+
+    // A file that ends exactly at the budget, with and without a final line break.
+    const exact = await write("exact.jsonl", first);
+    assert.deepEqual(await route(exact, 70), ["/w/alpha", false]);
+    const noBreak = await write("no-break.jsonl", first.trimEnd());
+    assert.deepEqual(await route(noBreak, 69), ["/w/alpha", false]);
+    // No working directory within the budget, and none at all.
+    const late = await write("late.jsonl", tail + first);
+    assert.deepEqual(await route(late, 4000), ["", true]);
+    const none = await write("none.jsonl", tail);
+    assert.deepEqual(await route(none, 16 * 1024), ["", false]);
+    // The physical read stays within the budget plus one read-ahead chunk.
+    const big = await write("big.jsonl", paddingLines(512 * 1024, "big") + first);
+    const { result, reads } = await withSourceReads(dir, () => readClaudeCodeSessionRoute(big, { maxReadBytes: 100 * 1024 }));
+    assert.equal(result.value.routeUnresolved, true);
+    assert.equal(reads.length, 1);
+    assert.ok(reads[0].stream.bytesRead <= 100 * 1024 + 64 * 1024, `${reads[0].stream.bytesRead} bytes read`);
+
+    // The unreduced CLI default of 16 MiB: a working directory whose line
+    // ends exactly at 16 MiB is found, one byte later it is not.
+    const home = path.join(root, "home");
+    const folder = path.join(home, "projects", "-work-alpha");
+    const atLimit = "e4111111-1111-4111-8111-111111111111";
+    const beyond = "e4222222-2222-4222-8222-222222222222";
+    const sessionText = (id, extra) => {
+      const [cwdRecord, ...rest] = minimalSession(id, ALPHA_CWD).map(line);
+      return paddingLines(ROUTE_READ_LIMIT_BYTES - Buffer.byteLength(cwdRecord) + extra, id) + cwdRecord + rest.join("");
+    };
+    await fs.mkdir(folder, { recursive: true });
+    await fs.writeFile(path.join(folder, `${atLimit}.jsonl`), sessionText(atLimit, 0));
+    await fs.writeFile(path.join(folder, `${beyond}.jsonl`), sessionText(beyond, 1));
+    const sessions = (await discoverClaudeCodeSessions(home)).sessions;
+    const before = await hashSources(sessions.map((entry) => entry.file));
+    assert.deepEqual(await route(sessions.find((entry) => entry.fileSessionId === atLimit)), [ALPHA_CWD, false]);
+    assert.deepEqual(await route(sessions.find((entry) => entry.fileSessionId === beyond)), ["", true]);
+    const cli = path.resolve("bin/export-claude-code-chats.mjs");
+    const { stdout } = await execute(process.execPath, [cli, "--claude-home", home, "--project", ALPHA_CWD, "--out", path.join(root, "out"), "--profile", "readable", "--json"], { maxBuffer: 16 * 1024 * 1024 });
+    const summary = JSON.parse(stdout);
+    assert.equal(summary.exportedSessionCount, 1);
+    assert.equal(summary.sessionsNotRouted, 1);
+    assert.deepEqual(await hashSources(sessions.map((entry) => entry.file)), before);
   } finally {
     await fs.rm(root, { recursive: true, force: true });
   }

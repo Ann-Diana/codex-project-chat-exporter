@@ -26,6 +26,22 @@ export function parseClaudeCodeArgs(argv) {
   return args;
 }
 
+// Recorded values come from transcripts and folder names. In the text list
+// every control character, terminal escape and line or direction mark is
+// shown as a visible \uXXXX escape, so one project is always one line with
+// three tab-separated columns. --json and the returned values keep the
+// original text.
+const DISPLAY_UNSAFE = /[\p{Cc}\u2028\u2029\u200e\u200f\u202a-\u202e\u2066-\u2069]/gu;
+
+export function displayField(value) {
+  return String(value).replace(DISPLAY_UNSAFE, (char) => `\\u${char.codePointAt(0).toString(16).toUpperCase().padStart(4, "0")}`);
+}
+
+export function formatProjectLine(project) {
+  const where = project.cwd ? displayField(project.cwd) : `(unknown) ${project.projectStorageDirs.map(displayField).join(", ")}`;
+  return `${project.sessions}\t${displayField(project.latestTimestamp)}\t${where}`;
+}
+
 function usageError(message) {
   const error = new Error(message);
   error.code = "USAGE";
@@ -61,7 +77,7 @@ export async function runClaudeCodeCli(argv) {
     const result = await listClaudeCodeProjects({ claudeHome: args["claude-home"] });
     if (args.json) console.log(JSON.stringify(result, null, 2));
     else {
-      for (const project of result.projects) console.log(`${project.sessions}\t${project.latestTimestamp}\t${project.cwd || `(unknown) ${project.projectStorageDirs.join(", ")}`}`);
+      for (const project of result.projects) console.log(formatProjectLine(project));
       if (result.skipped.length) console.log(`Skipped source files: ${result.skipped.length}`);
     }
     return result;
