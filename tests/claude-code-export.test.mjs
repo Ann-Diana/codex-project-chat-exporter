@@ -29,7 +29,7 @@ import {
   scanSessionForReading,
   writeChunk,
 } from "../lib/claude-code-export.mjs";
-import { displayField, formatProjectLine, runClaudeCodeCli } from "../bin/export-claude-code-chats.mjs";
+import { assertExactProjectArgument, displayField, formatProjectLine, runClaudeCodeCli } from "../bin/export-claude-code-chats.mjs";
 import { DISCOVERY_BYTES_PER_ENTRY, DISCOVERY_LIMITS, ROUTE_READ_LIMIT_BYTES, SESSION_METADATA_LIMITS, claudeProjectIdentity, compareTimestamps, discoverClaudeCodeSessions, discoveryEntryBytes, projectClaudeCodeRecord, readClaudeCodeSessionMeta, readClaudeCodeSessionRoute, splitRuntimeContext } from "../lib/claude-code-source.mjs";
 import { createSourceProtection } from "../lib/path-safety.mjs";
 import { streamSessionRecords } from "../lib/session-record-reader.mjs";
@@ -1921,6 +1921,84 @@ test("the documented handoff passes the parsed cwd from --list --json to --proje
     const unparsed = await runCli(["--claude-home", home, "--project", literal, "--out", path.join(root, "out-literal")]);
     assert.equal(unparsed.code, 1);
     assert.match(unparsed.stderr, /^NO_PROJECT_MATCH: /);
+  } finally {
+    await fs.rm(root, { recursive: true, force: true });
+  }
+});
+
+test("the CLI refuses a --project value with U+FFFD or an unpaired surrogate before it reads or writes", async () => {
+  const root = await tempRoot("claude-project-argument-");
+  try {
+    const [HIGH, LOW, FFFD, PAIR] = [ch(0xd800), ch(0xdc00), ch(0xfffd), ch(0x1f600)];
+    // Unit level: only U+FFFD and unpaired surrogates are refused.
+    for (const value of [`/w/s${HIGH}x`, `/w/s${LOW}x`, `/w/s${LOW}${HIGH}x`, `/w/s${HIGH}`, `/w/s${FFFD}x`]) {
+      assert.throws(() => assertExactProjectArgument(value), { code: "UNSUPPORTED_PROJECT_ARGUMENT" }, JSON.stringify(value));
+    }
+    for (const value of [`/w/s${PAIR}x`, "/work/plain", "C:\\Work\\App", `/w/s${BS}uD800x`, `/w/s${BS}uFFFDx`]) assertExactProjectArgument(value);
+
+    const home = path.join(root, "home");
+    const projects = path.join(home, "projects");
+    const cwds = { high: `/work/s${HIGH}x`, low: `/work/s${LOW}x`, replacement: `/work/s${FFFD}x`, pair: `/work/s${PAIR}x`, plain: "/work/plain" };
+    const ids = { high: "e9a11111-1111-4111-8111-111111111111", low: "e9a22222-2222-4222-8222-222222222222", replacement: "e9a33333-3333-4333-8333-333333333333", pair: "e9a44444-4444-4444-8444-444444444444", plain: "e9a55555-5555-4555-8555-555555555555" };
+    const files = [];
+    for (const [index, key] of Object.keys(cwds).entries()) {
+      const file = path.join(projects, `-work-${index}`, `${ids[key]}.jsonl`);
+      await writeJsonl(file, minimalSession(ids[key], cwds[key]));
+      files.push(file);
+    }
+    const before = await hashSources(files);
+    const listed = JSON.parse((await runCli(["--claude-home", home, "--list", "--json"])).stdout).projects;
+    const parsedCwd = (key) => listed.find((project) => project.cwd === cwds[key]).cwd;
+
+    // The real CLI process: a high or low unpaired surrogate (which may arrive
+    // as U+FFFD) and a real U+FFFD stop with a controlled error. No output
+    // folder is created, so nothing of another project is exported.
+    for (const key of ["high", "low", "replacement"]) {
+      const out = path.join(root, `out-${key}`);
+      const run = await runCli(["--claude-home", home, "--project", parsedCwd(key), "--out", out, "--profile", "readable", "--json"]);
+      assert.equal(run.code, 1, key);
+      assert.equal(run.stdout, "", key);
+      assert.match(run.stderr, /^UNSUPPORTED_PROJECT_ARGUMENT: /, key);
+      await assert.rejects(fs.lstat(out), { code: "ENOENT" }, `${key}: no output folder`);
+    }
+
+    // In process, with the original value: refused before the projects folder
+    // is listed or any transcript is opened.
+    const listings = [];
+    const originalOpendir = fs.opendir;
+    const opendirSpy = mock.method(fs, "opendir", function (directory, ...rest) {
+      listings.push(directory);
+      return originalOpendir.call(this, directory, ...rest);
+    });
+    try {
+      for (const key of ["high", "low", "replacement"]) {
+        const out = path.join(root, `in-process-${key}`);
+        const { result, reads } = await withSourceReads(projects, () => runClaudeCodeCli(["--claude-home", home, "--project", cwds[key], "--out", out]));
+        assert.equal(result.error?.code, "UNSUPPORTED_PROJECT_ARGUMENT", key);
+        assert.deepEqual(reads, [], `${key}: no transcript opened`);
+        await assert.rejects(fs.lstat(out), { code: "ENOENT" }, `${key}: no output folder`);
+      }
+    } finally {
+      opendirSpy.mock.restore();
+    }
+    assert.deepEqual(listings, [], "the projects folder was not listed");
+    assert.deepEqual(await hashSources(files), before, "sources are unchanged");
+
+    // A valid surrogate pair and an ordinary path still work through the CLI.
+    for (const key of ["pair", "plain"]) {
+      const out = path.join(root, `out-${key}`);
+      const run = await runCli(["--claude-home", home, "--project", parsedCwd(key), "--out", out, "--profile", "readable", "--json"]);
+      assert.equal(run.code, 0, run.stderr);
+      const sessions = JSON.parse(await fs.readFile(path.join(out, "manifest.json"), "utf8")).sessions;
+      assert.deepEqual(sessions.map((session) => [session.source_session_id, session.project_paths]), [[ids[key], [cwds[key]]]], key);
+    }
+
+    // The programmatic API selects each project exactly by its original value.
+    for (const key of Object.keys(cwds)) {
+      const selected = await exportClaudeCodeArchive({ claudeHome: home, outputDirectory: path.join(root, `api-${key}`), scope: "project", project: cwds[key], exportProfile: "readable" });
+      assert.deepEqual(selected.rows.map((row) => row.source_session_id), [ids[key]], key);
+    }
+    assert.deepEqual(await hashSources(files), before, "sources are unchanged");
   } finally {
     await fs.rm(root, { recursive: true, force: true });
   }

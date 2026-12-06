@@ -88,6 +88,19 @@ export function formatProjectLine(project) {
   return `${project.sessions}\t${displayField(project.latestTimestamp)}\t${where}`;
 }
 
+// A --project value crosses the process boundary as an argument. On the way,
+// an unpaired UTF-16 surrogate can be replaced with U+FFFD, so the value that
+// arrives may name another recorded project. The CLI therefore refuses any
+// --project value with U+FFFD or an unpaired surrogate before it reads a
+// source or creates output; it does not guess, decode or fall back to another
+// selection. The programmatic API still compares original values exactly.
+export function assertExactProjectArgument(value) {
+  if (value.isWellFormed() && !value.includes("\uFFFD")) return;
+  const error = new Error("--project contains U+FFFD or an unpaired UTF-16 surrogate. Such a value can change on its way into this process and could name another project, so the CLI does not use it. Export this project with exportClaudeCodeArchive from lib/claude-code-export.mjs and its original cwd value.");
+  error.code = "UNSUPPORTED_PROJECT_ARGUMENT";
+  throw error;
+}
+
 function usageError(message) {
   const error = new Error(message);
   error.code = "USAGE";
@@ -114,6 +127,8 @@ Options:
 
 --list prints a masked display for reading. To choose a project for --project,
 parse the output of --list --json and pass the chosen entry's cwd value unchanged.
+--project refuses values with U+FFFD or an unpaired UTF-16 surrogate
+(UNSUPPORTED_PROJECT_ARGUMENT); see docs/claude-code-source.md.
 
 Source transcripts are opened read-only. The Raw JSONL snapshot is the canonical copy;
 Markdown, HTML, DOCX and PDF are derived reading views.`);
@@ -133,6 +148,7 @@ export async function runClaudeCodeCli(argv) {
   }
   if (!args.all && !args.project) throw usageError("Choose --all, --project <recorded working directory> or --list.");
   if (!args.out) throw usageError("Choose an output folder with --out <folder>.");
+  if (args.project) assertExactProjectArgument(args.project);
   const result = await exportClaudeCodeArchive({
     claudeHome: args["claude-home"],
     outputDirectory: args.out,
