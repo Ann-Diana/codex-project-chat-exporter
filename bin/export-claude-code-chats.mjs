@@ -26,19 +26,56 @@ export function parseClaudeCodeArgs(argv) {
   return args;
 }
 
-// Recorded values come from transcripts and folder names. In the text list
-// every control character, terminal escape and line or direction mark is
-// shown as a visible \uXXXX escape, so one project is always one line with
-// three tab-separated columns. --json and the returned values keep the
-// original text.
-const DISPLAY_UNSAFE = /[\p{Cc}\u2028\u2029\u200e\u200f\u202a-\u202e\u2066-\u2069]/gu;
+// Recorded values, folder names, arguments and error messages can hold any
+// text. Everything this CLI prints for people passes through displayField:
+// control characters, terminal escapes and line or direction marks become a
+// visible \uXXXX escape, so no value adds lines or controls the terminal.
+// The form stays decodable: a run of backslashes directly before such an
+// escape or before a literal "u" is doubled; all other backslashes, as in
+// C:\Work\App or \\server\share, are shown as they are. A real line break
+// thus shows as \u000A and the literal text \u000A as \\u000A. --json and
+// the returned values keep the original text.
+const DISPLAY_UNSAFE = /[\p{Cc}\u061c\u200e\u200f\u2028\u2029\u202a-\u202e\u2066-\u2069]/u;
+// The same characters except the line breaks JSON.stringify uses for layout;
+// inside strings it already escapes C0 controls.
+const JSON_UNSAFE = /[\u007f-\u009f\u061c\u200e\u200f\u2028\u2029\u202a-\u202e\u2066-\u2069]/gu;
 
-export function displayField(value) {
-  return String(value).replace(DISPLAY_UNSAFE, (char) => `\\u${char.codePointAt(0).toString(16).toUpperCase().padStart(4, "0")}`);
+function unicodeEscape(char) {
+  return `\\u${char.codePointAt(0).toString(16).toUpperCase().padStart(4, "0")}`;
 }
 
+// extraEscape(char, index) marks further characters to show as escapes.
+export function displayField(value, extraEscape = () => false) {
+  let shown = "";
+  let backslashes = "";
+  let index = 0;
+  for (const char of String(value)) {
+    if (char === "\\") {
+      backslashes += char;
+    } else {
+      const escaped = DISPLAY_UNSAFE.test(char) || extraEscape(char, index);
+      if (escaped || char === "u") shown += backslashes + backslashes + (escaped ? unicodeEscape(char) : char);
+      else shown += backslashes + char;
+      backslashes = "";
+    }
+    index += 1;
+  }
+  return shown + backslashes;
+}
+
+// JSON for terminals: parses to exactly the same values.
+export function terminalJson(value) {
+  return JSON.stringify(value, null, 2).replace(JSON_UNSAFE, unicodeEscape);
+}
+
+// One project per line: sessions, latest timestamp, then the working
+// directory or, when none is recorded, "(unknown) " and the storage folder
+// names joined by ", ". To keep these apart, a working directory that starts
+// with "(" shows it as \u0028 and a comma in a folder name shows as \u002C.
 export function formatProjectLine(project) {
-  const where = project.cwd ? displayField(project.cwd) : `(unknown) ${project.projectStorageDirs.map(displayField).join(", ")}`;
+  const where = project.cwd
+    ? displayField(project.cwd, (char, index) => index === 0 && char === "(")
+    : `(unknown) ${project.projectStorageDirs.map((name) => displayField(name, (char) => char === ",")).join(", ")}`;
   return `${project.sessions}\t${displayField(project.latestTimestamp)}\t${where}`;
 }
 
@@ -75,7 +112,7 @@ export async function runClaudeCodeCli(argv) {
   if (args.help) { printHelp(); return null; }
   if (args.list) {
     const result = await listClaudeCodeProjects({ claudeHome: args["claude-home"] });
-    if (args.json) console.log(JSON.stringify(result, null, 2));
+    if (args.json) console.log(terminalJson(result));
     else {
       for (const project of result.projects) console.log(formatProjectLine(project));
       if (result.skipped.length) console.log(`Skipped source files: ${result.skipped.length}`);
@@ -96,10 +133,10 @@ export async function runClaudeCodeCli(argv) {
   });
   if (args.json) {
     const { rows: _rows, ...summary } = result;
-    console.log(JSON.stringify(summary, null, 2));
+    console.log(terminalJson(summary));
   } else {
-    console.log(`Exported ${result.exportedSessionCount} Claude Code session(s) from ${result.exportedProjectCount} project(s) to ${result.outputDirectory}`);
-    console.log(`Index: ${result.htmlIndexPath}`);
+    console.log(`Exported ${result.exportedSessionCount} Claude Code session(s) from ${result.exportedProjectCount} project(s) to ${displayField(result.outputDirectory)}`);
+    console.log(`Index: ${displayField(result.htmlIndexPath)}`);
     if (result.skippedSources) console.log(`Skipped source files: ${result.skippedSources} (see manifest.json)`);
   }
   return result;
@@ -108,8 +145,9 @@ export async function runClaudeCodeCli(argv) {
 const isCli = process.argv[1] && import.meta.url === pathToFileURL(path.resolve(process.argv[1])).href;
 if (isCli) {
   runClaudeCodeCli(process.argv.slice(2)).catch((error) => {
-    console.error(`${error.code ? `${error.code}: ` : ""}${error.message}`);
-    process.exitCode = error.code === "USAGE" ? 2 : 1;
+    // Only the printed text is masked; the error object and exit code stay as they are.
+    console.error(displayField(`${error?.code ? `${error.code}: ` : ""}${error?.message ?? error}`));
+    process.exitCode = error?.code === "USAGE" ? 2 : 1;
   });
 }
 

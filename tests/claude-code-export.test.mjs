@@ -29,7 +29,7 @@ import {
   scanSessionForReading,
   writeChunk,
 } from "../lib/claude-code-export.mjs";
-import { displayField, formatProjectLine } from "../bin/export-claude-code-chats.mjs";
+import { displayField, formatProjectLine, runClaudeCodeCli } from "../bin/export-claude-code-chats.mjs";
 import { DISCOVERY_BYTES_PER_ENTRY, DISCOVERY_LIMITS, ROUTE_READ_LIMIT_BYTES, SESSION_METADATA_LIMITS, claudeProjectIdentity, compareTimestamps, discoverClaudeCodeSessions, discoveryEntryBytes, projectClaudeCodeRecord, readClaudeCodeSessionMeta, readClaudeCodeSessionRoute, splitRuntimeContext } from "../lib/claude-code-source.mjs";
 import { createSourceProtection } from "../lib/path-safety.mjs";
 import { streamSessionRecords } from "../lib/session-record-reader.mjs";
@@ -1592,6 +1592,234 @@ test("the routing budget reads every record whose line ends within it", async ()
     assert.equal(summary.exportedSessionCount, 1);
     assert.equal(summary.sessionsNotRouted, 1);
     assert.deepEqual(await hashSources(sessions.map((entry) => entry.file)), before);
+  } finally {
+    await fs.rm(root, { recursive: true, force: true });
+  }
+});
+
+// Control characters and backslashes are built from code points so that the
+// test source itself holds no escape sequences.
+const BS = String.fromCharCode(92);
+const ch = (code) => String.fromCodePoint(code);
+const [LF, CR, TAB, ESC, BEL] = [10, 13, 9, 27, 7].map(ch);
+const RAW_CONTROL = new RegExp(`[${[[0, 8], [11, 31], [127, 159]].map(([from, to]) => `${ch(from)}-${ch(to)}`).join("")}${[0x61c, 0x200e, 0x200f, 0x2028, 0x2029, 0x202e, 0x2066, 0x2069].map(ch).join("")}]`, "u");
+
+async function runCli(args) {
+  const cli = path.resolve("bin/export-claude-code-chats.mjs");
+  try {
+    const { stdout, stderr } = await execute(process.execPath, [cli, ...args], { maxBuffer: 16 * 1024 * 1024 });
+    return { code: 0, stdout, stderr };
+  } catch (error) {
+    if (typeof error.code !== "number") throw error;
+    return { code: error.code, stdout: error.stdout, stderr: error.stderr };
+  }
+}
+
+// Decodes the CLI display form: \uXXXX after an odd run of backslashes is
+// an escaped character; otherwise a run before "u" is halved.
+function decodeDisplay(shown) {
+  let out = "";
+  for (let index = 0; index < shown.length;) {
+    if (shown[index] !== BS) { out += shown[index]; index += 1; continue; }
+    let end = index;
+    while (shown[end] === BS) end += 1;
+    const run = end - index;
+    if (shown[end] !== "u") { out += BS.repeat(run); index = end; continue; }
+    if (run % 2) { out += BS.repeat((run - 1) / 2) + ch(parseInt(shown.slice(end + 1, end + 5), 16)); index = end + 5; }
+    else { out += `${BS.repeat(run / 2)}u`; index = end + 1; }
+  }
+  return out;
+}
+
+test("the projects folder is bound to the Claude Code home before it is listed", async () => {
+  const root = await tempRoot("claude-projects-root-");
+  try {
+    // A foreign folder shaped like a projects folder, with a transcript.
+    const foreign = path.join(root, "foreign");
+    const foreignId = "e5111111-1111-4111-8111-111111111111";
+    await writeJsonl(path.join(foreign, "-work-foreign", `${foreignId}.jsonl`), minimalSession(foreignId, "/work/foreign"));
+    const foreignFile = path.join(foreign, "-work-foreign", `${foreignId}.jsonl`);
+    const foreignBefore = await hashSources([foreignFile]);
+    // A regular home as control.
+    const regular = path.join(root, "regular");
+    const regularId = "e5222222-2222-4222-8222-222222222222";
+    await writeJsonl(path.join(regular, "projects", "-work-alpha", `${regularId}.jsonl`), minimalSession(regularId, ALPHA_CWD));
+    assert.deepEqual((await listClaudeCodeProjects({ claudeHome: regular })).projects.map((project) => project.cwd), [ALPHA_CWD]);
+    // The home itself may be reached through a link: aliases of the home are not refused.
+    const linkedHome = path.join(root, "linked-home");
+    await fs.symlink(regular, linkedHome, "junction");
+    assert.deepEqual((await listClaudeCodeProjects({ claudeHome: linkedHome })).projects.map((project) => project.cwd), [ALPHA_CWD]);
+
+    // A missing projects folder.
+    const missing = path.join(root, "missing");
+    await fs.mkdir(missing);
+    await assert.rejects(listClaudeCodeProjects({ claudeHome: missing }), { code: "NO_SESSIONS" });
+    await assert.rejects(exportClaudeCodeArchive({ claudeHome: missing, outputDirectory: path.join(root, "out-missing"), scope: "all" }), { code: "NO_SESSIONS" });
+    const missingCli = await runCli(["--claude-home", missing, "--list", "--json"]);
+    assert.equal(missingCli.code, 1);
+    assert.match(missingCli.stderr, /^NO_SESSIONS: /);
+
+    const homes = [];
+    const junctionHome = path.join(root, "junction-home");
+    await fs.mkdir(junctionHome);
+    await fs.symlink(foreign, path.join(junctionHome, "projects"), "junction");
+    homes.push(junctionHome);
+    // A directory symbolic link, where the system allows creating one.
+    const symlinkHome = path.join(root, "symlink-home");
+    await fs.mkdir(symlinkHome);
+    try {
+      await fs.symlink(foreign, path.join(symlinkHome, "projects"), "dir");
+      homes.push(symlinkHome);
+    } catch (error) {
+      if (error?.code !== "EPERM") throw error;
+    }
+
+    for (const home of homes) {
+      const opened = [];
+      const originalOpendir = fs.opendir;
+      const opendirSpy = mock.method(fs, "opendir", function (directory, ...rest) {
+        opened.push(directory);
+        return originalOpendir.call(this, directory, ...rest);
+      });
+      const refused = (error) => error.code === "UNSAFE_EXPORT_PATH" && /symbolic link or junction and is not followed/.test(error.message);
+      const out = path.join(root, `out-${path.basename(home)}`);
+      let listing;
+      let exporting;
+      try {
+        listing = await withSourceReads(foreign, () => listClaudeCodeProjects({ claudeHome: home }));
+        exporting = await withSourceReads(foreign, () => exportClaudeCodeArchive({ claudeHome: home, outputDirectory: out, scope: "all" }));
+      } finally {
+        opendirSpy.mock.restore();
+      }
+      assert.ok(refused(listing.result.error), String(listing.result.error));
+      assert.ok(refused(exporting.result.error), String(exporting.result.error));
+      assert.deepEqual([...listing.reads, ...exporting.reads], [], "no foreign transcript is read");
+      assert.deepEqual(opened, [], "nothing behind the link is listed");
+      await assert.rejects(fs.access(out));
+      for (const args of [["--list"], ["--list", "--json"]]) {
+        const cli = await runCli(["--claude-home", home, ...args]);
+        assert.equal(cli.code, 1);
+        assert.equal(cli.stdout, "");
+        assert.match(cli.stderr, /^UNSAFE_EXPORT_PATH: The Claude Code projects folder is a symbolic link or junction/);
+        assert.ok(!cli.stderr.includes("/work/foreign"));
+      }
+      // The link and its target are unchanged.
+      assert.ok((await fs.lstat(path.join(home, "projects"))).isSymbolicLink());
+    }
+    assert.deepEqual(await hashSources([foreignFile]), foreignBefore);
+    assert.deepEqual(await fs.readdir(foreign), ["-work-foreign"]);
+  } finally {
+    await fs.rm(root, { recursive: true, force: true });
+  }
+});
+
+test("the --list text keeps escaped characters and literal escape text apart", async () => {
+  const root = await tempRoot("claude-list-decodable-");
+  try {
+    const home = path.join(root, "home");
+    const cwds = [
+      `/work/a${LF}b`, `/work/a${BS}u000Ab`,
+      `/work/c${CR}d`, `/work/c${BS}u000Dd`,
+      `/work/e${TAB}f`, `/work/e${BS}u0009f`,
+      `/work/g${ESC}[31mh`, `/work/g${BS}u001B[31mh`,
+      `/work/i${BS}${LF}j`, `/work/i${BS}${BS}u000Aj`,
+      `/work/k${ch(0x9b)}l${ch(0x202e)}m${ch(0x61c)}n`,
+      `C:${BS}Work${BS}App`, `C:${BS}work${BS}utils`, `${BS}${BS}server${BS}share${BS}project`,
+      "(unknown) -work-plain",
+    ];
+    const ids = cwds.map((_, index) => `e6${String(index).padStart(6, "0")}-1111-4111-8111-111111111111`);
+    for (const [index, cwd] of cwds.entries()) await writeJsonl(path.join(home, "projects", `-work-${index}`, `${ids[index]}.jsonl`), minimalSession(ids[index], cwd));
+    // Sessions without a working directory are shown by their storage folder.
+    const noCwd = (id) => [{ type: "user", uuid: `${id}-u`, parentUuid: null, sessionId: id, timestamp: "2026-12-04T09:00:00.000Z", message: { role: "user", content: "No working directory." } }];
+    const storageDirs = ["-work-plain", "-work-a, b"];
+    for (const [index, dir] of storageDirs.entries()) {
+      const id = `e7${String(index).padStart(6, "0")}-1111-4111-8111-111111111111`;
+      await writeJsonl(path.join(home, "projects", dir, `${id}.jsonl`), noCwd(id));
+    }
+
+    const listed = await runCli(["--claude-home", home, "--list"]);
+    assert.equal(listed.code, 0, listed.stderr);
+    assert.ok(!RAW_CONTROL.test(listed.stdout), "no raw control or direction character is printed");
+    const lines = listed.stdout.split(LF).filter(Boolean);
+    assert.equal(lines.length, cwds.length + storageDirs.length, "one line per project");
+    const shown = lines.map((line) => {
+      const columns = line.split(TAB);
+      assert.equal(columns.length, 3, JSON.stringify(line));
+      return columns[2];
+    });
+    assert.equal(new Set(shown).size, shown.length, "different values never look the same");
+    const decoded = shown.map((text) => text.startsWith("(unknown) ")
+      ? { dirs: text.slice("(unknown) ".length).split(", ").map(decodeDisplay) }
+      : { cwd: decodeDisplay(text) });
+    assert.deepEqual(decoded.filter((entry) => entry.cwd !== undefined).map((entry) => entry.cwd).sort(), [...cwds].sort());
+    assert.deepEqual(decoded.filter((entry) => entry.dirs).map((entry) => entry.dirs).sort(), storageDirs.map((dir) => [dir]).sort());
+    // Ordinary Windows and UNC paths look as they are; a real line break and its literal text differ.
+    assert.ok(shown.includes(`C:${BS}Work${BS}App`));
+    assert.ok(shown.includes(`${BS}${BS}server${BS}share${BS}project`));
+    assert.ok(shown.includes(`C:${BS}work${BS}${BS}utils`));
+    assert.ok(shown.includes(`/work/a${BS}u000Ab`) && shown.includes(`/work/a${BS}${BS}u000Ab`));
+    assert.ok(shown.includes(`${BS}u0028unknown) -work-plain`) && shown.includes("(unknown) -work-plain"));
+    assert.ok(shown.includes(`(unknown) -work-a${BS}u002C b`));
+
+    // --json parses to the original values and prints no raw C1 or direction characters.
+    const json = await runCli(["--claude-home", home, "--list", "--json"]);
+    assert.equal(json.code, 0, json.stderr);
+    assert.ok(!RAW_CONTROL.test(json.stdout));
+    const parsed = JSON.parse(json.stdout);
+    assert.deepEqual(parsed.projects.map((project) => project.cwd).filter(Boolean).sort(), [...cwds].sort());
+    assert.deepEqual(parsed, JSON.parse(JSON.stringify(await listClaudeCodeProjects({ claudeHome: home }))));
+    // The original value still selects its project, and only that one.
+    const selected = await exportClaudeCodeArchive({ claudeHome: home, outputDirectory: path.join(root, "out"), scope: "project", project: `/work/a${BS}u000Ab` });
+    assert.deepEqual(selected.rows.map((row) => row.project_paths), [[`/work/a${BS}u000Ab`]]);
+  } finally {
+    await fs.rm(root, { recursive: true, force: true });
+  }
+});
+
+test("CLI errors and outputs show dynamic values with visible escapes and keep exit codes", async () => {
+  const root = await tempRoot("claude-cli-errors-");
+  try {
+    const oneLine = (text) => {
+      assert.ok(text.endsWith(LF), JSON.stringify(text));
+      assert.equal(text.slice(0, -1).includes(LF), false, JSON.stringify(text));
+      assert.ok(!RAW_CONTROL.test(text) && !text.includes(CR), JSON.stringify(text));
+    };
+    // An invalid argument and an unknown option.
+    const argument = `x${LF}y${ESC}[2J${BS}u000A`;
+    const invalid = await runCli([argument]);
+    assert.equal(invalid.code, 2);
+    assert.equal(invalid.stdout, "");
+    oneLine(invalid.stderr);
+    assert.equal(invalid.stderr, `USAGE: Unexpected argument: x${BS}u000Ay${BS}u001B[2J${BS}${BS}u000A${LF}`);
+    const option = `--bo${ESC}]0;title${BEL}gus`;
+    const unknown = await runCli([option]);
+    assert.equal(unknown.code, 2);
+    assert.equal(unknown.stderr, `USAGE: Unknown option: --bo${BS}u001B]0;title${BS}u0007gus${LF}`);
+    // A filesystem error that names a path with control characters.
+    const home = path.join(root, `home${LF}${ESC}[31m${TAB}x`);
+    const missing = await runCli(["--claude-home", home, "--list"]);
+    assert.equal(missing.code, 1);
+    assert.equal(missing.stdout, "");
+    oneLine(missing.stderr);
+    assert.ok(missing.stderr.startsWith("NO_SESSIONS: "), missing.stderr);
+    assert.ok(missing.stderr.includes(`home${BS}u000A${BS}u001B[31m${BS}u0009x`), missing.stderr);
+
+    // Programmatic callers get the original error objects.
+    await assert.rejects(runClaudeCodeCli([argument]), (error) => error.code === "USAGE" && error.message === `Unexpected argument: ${argument}`);
+    await assert.rejects(runClaudeCodeCli(["--claude-home", home, "--list"]), (error) => error.code === "NO_SESSIONS" && error.message.includes(home));
+
+    // The export summary escapes the output paths; --json keeps them.
+    const source = path.join(root, "source");
+    await writeClaudeCodeFixture(source);
+    const out = path.join(root, `out${ch(0x202e)}${ch(0x7f)}x`);
+    const exported = await runCli(["--claude-home", source, "--all", "--out", out]);
+    assert.equal(exported.code, 0, exported.stderr);
+    assert.ok(!RAW_CONTROL.test(exported.stdout), JSON.stringify(exported.stdout));
+    assert.ok(exported.stdout.includes(`out${BS}u202E${BS}u007Fx`));
+    const again = await runCli(["--claude-home", source, "--all", "--out", out, "--json"]);
+    assert.equal(again.code, 0, again.stderr);
+    assert.ok(!RAW_CONTROL.test(again.stdout));
+    assert.equal(JSON.parse(again.stdout).outputDirectory, out);
   } finally {
     await fs.rm(root, { recursive: true, force: true });
   }
