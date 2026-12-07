@@ -17,7 +17,7 @@ Keep a readable record of a project's decisions, review an earlier session or pr
 
 > **Direct DOCX and PDF generation – locally, from the same readable document model, without Word, LibreOffice or cloud conversion.**
 
-Markdown, HTML, DOCX and PDF follow the same selected session content in the same order. Selected images appear inline and also remain in the deduplicated asset folder.
+Markdown, HTML, DOCX and PDF follow the same selected session content in the same order. PNG and JPEG images appear inline and remain in the deduplicated asset folder. WebP previews appear in Markdown and HTML, with filename references in Word and PDF.
 
 - Export the current workspace, another recorded project or all local sessions.
 - Reconstruct paginated fork histories from validated local rollout references.

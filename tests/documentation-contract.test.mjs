@@ -419,11 +419,14 @@ test("public documentation keeps scope, format, privacy and version contracts co
   assert.ok(releasePreparation.indexOf("## Unreleased") < releasePreparation.indexOf("## 0.3.1 – 2026-09-06"));
   assert.ok(releasePreparation.includes("The latest published release is `v0.4.0`, dated 2026-09-23."));
 
-  const candidateNotes = version => normalizeTextLineEndings(extensionChangelog).split("## " + version + " – Unreleased\n")[1].split("\n## ")[0].trim();
+  const candidateNotes = version => {
+    const heading = ["0.2.35", "0.2.36", "0.2.37"].includes(version) ? "## " + version : `## ${version} – Unreleased`;
+    return markdownSection(extensionChangelog, heading).slice(heading.length).trim();
+  };
   const sources = markdownLinkTargets(candidateNotes("0.2.20"));
   assert.ok(sources.some(target => target === "https://openai.com/daybreak/red-team/"), "the 0.2.20 notes must link to the Daybreak Red Team source");
   const rootUnreleased = normalizeTextLineEndings(changelog).split("## Unreleased\n")[1].split("## 0.4.0 – 2026-09-23")[0].trim();
-  const candidates = ["0.2.34", "0.2.33", "0.2.32", "0.2.31", "0.2.30", "0.2.29", "0.2.28", "0.2.27", "0.2.26", "0.2.25", "0.2.24", "0.2.23", "0.2.22", "0.2.21", "0.2.20"];
+  const candidates = ["0.2.37", "0.2.36", "0.2.35", "0.2.34", "0.2.33", "0.2.32", "0.2.31", "0.2.30", "0.2.29", "0.2.28", "0.2.27", "0.2.26", "0.2.25", "0.2.24", "0.2.23", "0.2.22", "0.2.21", "0.2.20"];
   assert.equal(rootUnreleased, candidates.map(version => "### VS Code extension candidate " + version + "\n\n" + candidateNotes(version)).join("\n\n"));
 
   const rootPackage = JSON.parse(await fs.readFile(path.join(repositoryRoot, "package.json"), "utf8"));
@@ -432,7 +435,7 @@ test("public documentation keeps scope, format, privacy and version contracts co
   assert.equal(lockfile.version, rootPackage.version);
   assert.equal(lockfile.packages[""].version, rootPackage.version);
   const extensionPackage = JSON.parse(await fs.readFile(path.join(repositoryRoot, "integrations", "vscode", "package.json"), "utf8"));
-  assert.equal(extensionPackage.version, "0.2.34");
+  assert.equal(extensionPackage.version, "0.2.37");
   assert.equal(extensionPackage.contributes.configuration.properties["codexProjectChatExporter.outputDirectory"].description, "Absolute local base folder. Each export creates a new dated subfolder inside it. If empty, choose a base folder for each export.");
   assert.equal(extensionPackage.publisher, "ann-diana");
   assert.equal(extensionPackage.name, "codex-project-chat-exporter-vscode");

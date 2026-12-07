@@ -3,10 +3,16 @@ import fs from "node:fs/promises";
 import path from "node:path";
 import JSZip from "jszip";
 import xmlJs from "xml-js";
+import { createHash } from "node:crypto";
 import { createRequire } from "node:module";
 import { createContext, createFakeVscode, folder } from "./vscode-host.mjs";
 
 const require = createRequire(import.meta.url);
+
+// Separate synthetic WebP files let the test identify which source supplied an asset.
+const USER_WEBP = "UklGRloAAABXRUJQVlA4WAoAAAAQAAAAAgAAAQAAQUxQSAcAAAAAbGxsbGxsAFZQOCAsAAAA0AEAnQEqAwACAAFAJiWgAnS6AfgAA7AA/vWJH/5xLHU7u7P/4s5GI7LwAAA=";
+const TOOL_WEBP = "UklGRh4AAABXRUJQVlA4TBEAAAAvAkAAAAfQpWL0sv+BiOh/AAA=";
+const webpPart = data => ({ type: "image", source: { type: "base64", media_type: "image/webp", data } });
 
 // Exercise the registered command from the extracted extension. No runtime is injected.
 export async function checkInstalledCommands(installedRoot, temp, codexHome) {
@@ -18,18 +24,27 @@ export async function checkInstalledCommands(installedRoot, temp, codexHome) {
   await fs.mkdir(directory, { recursive: true });
   await fs.mkdir(base);
   await fs.writeFile(path.join(base, "manifest.json"), "foreign manifest");
-  const paths = ["/project/\uD800", "/project/\uFFFD", "/project/\\uD800", workspace, "/project/\uDC00"];
+  const paths = ["/project/\uD800", "/project/\uFFFD", "/project/\\uD800", workspace, "/project/\uDC00",
+    "C:\\Synthetic\\first\\sample", "C:\\Synthetic\\second\\sample"];
   const files = [];
   for (const [i, cwd] of paths.entries()) {
     const id = "bbbbbbbb-1111-4111-8111-" + String(i + 1).padStart(12, "0");
     const file = path.join(directory, id + ".jsonl");
-    const data = JSON.stringify({ type: "user", uuid: "prompt", sessionId: id, cwd, message: { role: "user", content: "Synthetic " + i } }) + "\n";
+    const records = [{ type: "user", uuid: "prompt", sessionId: id, cwd, message: { role: "user", content: "Synthetic " + i } }];
+    if (cwd === workspace) {
+      records[0].message.content = [{ type: "text", text: "Synthetic screenshot" }, webpPart(USER_WEBP)];
+      records.push({ type: "user", uuid: "preview", sessionId: id, cwd, message: { role: "user",
+        content: [{ type: "tool_result", tool_use_id: "read-preview", content: [webpPart(TOOL_WEBP)] }] } });
+    }
+    if (i === 0) records.push({ type: "ai-title", aiTitle: "Generated title" });
+    if (i === 1) records.push({ type: "custom-title", customTitle: "Renamed chat" });
+    const data = records.map(record => JSON.stringify(record)).join("\n") + "\n";
     await fs.writeFile(file, data);
     files.push({ id, file, data });
   }
 
   let source = "claude-code", scope = "recorded-project", profile = "complete", wanted = paths[0];
-  let labels, expectedProfiles = ["complete", "readable"];
+  let tooltips, selectedTooltip, expectedProfiles = ["complete", "readable"];
   const fake = createFakeVscode({
     config: { claudeHome: home, codexHome, outputDirectory: base },
     workspaceFolders: [folder(workspace)],
@@ -41,8 +56,17 @@ export async function checkInstalledCommands(installedRoot, temp, codexHome) {
       }
       if (placeHolder === "Choose what to export") return items.find(item => item.scope === scope);
       if (placeHolder === "Choose a project folder from Claude Code history") {
-        labels = items.map(item => item.label);
-        return items.find(item => item.project.cwd === wanted);
+        tooltips = items.map(item => item.buttons[0].tooltip);
+        for (const [i, item] of items.entries()) {
+          assert.equal(item.buttons[0].iconPath.id, "info");
+          assert.ok(item.label.endsWith(tooltips[i]));
+          if (item.project.cwd === paths[0]) assert.ok(item.label.startsWith("Generated title  ·  "));
+          if (item.project.cwd === paths[1]) assert.ok(item.label.startsWith("Renamed chat  ·  "));
+          if (item.project.cwd === paths[6]) assert.ok(item.label.startsWith("Synthetic 6  ·  "));
+        }
+        const selected = items.find(item => item.project.cwd === wanted);
+        selectedTooltip = selected.buttons[0].tooltip;
+        return selected;
       }
       if (placeHolder === "Choose an export profile") {
         assert.deepEqual(items.map(item => item.profile), expectedProfiles);
@@ -73,11 +97,13 @@ export async function checkInstalledCommands(installedRoot, temp, codexHome) {
     }
     return { result, manifest };
   }
-  for (const index of [0, 1, 2, 4]) {
+  for (const index of [0, 1, 2, 4, 5, 6]) {
     wanted = paths[index];
     const { result, manifest } = await run();
-    assert.equal(new Set(labels).size, paths.length);
-    assert.ok(labels.includes("/project/\\uD800") && labels.includes("/project/\\\\uD800"));
+    assert.equal(new Set(tooltips).size, paths.length);
+    assert.ok(tooltips.includes("/project/\\uD800") && tooltips.includes("/project/\\\\uD800"));
+    const confirmation = fake.messages.filter(entry => entry.type === "warning").at(-1);
+    assert.ok(confirmation.message.includes("recorded under " + selectedTooltip + "?"));
     const [row] = manifest.sessions;
     assert.equal(manifest.sessions.length, 1);
     assert.equal(row.project, wanted);
@@ -90,6 +116,15 @@ export async function checkInstalledCommands(installedRoot, temp, codexHome) {
   const current = await run();
   assert.equal(current.manifest.sessions[0].project, workspace);
   assert.equal(current.manifest.sessions[0].raw_export_file, "");
+  await checkWebpAssets(current, false);
+  fake.config.set("includeTools", true);
+  profile = "complete";
+  const withPreviews = await run();
+  await checkWebpAssets(withPreviews, true);
+  const raw = withPreviews.manifest.sessions[0].raw_export_file;
+  assert.equal(await fs.readFile(path.join(withPreviews.result.outputDirectory, raw), "utf8"), files[3].data);
+  fake.config.set("includeTools", false);
+  profile = "readable";
   scope = "all";
   const all = await run();
   assert.equal(all.manifest.sessions.length, paths.length);
@@ -100,6 +135,31 @@ export async function checkInstalledCommands(installedRoot, temp, codexHome) {
   assert.ok((await run()).manifest.sessions.length > 0);
   assert.equal(await fs.readFile(path.join(base, "manifest.json"), "utf8"), "foreign manifest");
   for (const { file, data } of files) assert.equal(await fs.readFile(file, "utf8"), data);
+}
+
+async function checkWebpAssets({ result, manifest }, includeTools) {
+  const root = result.outputDirectory;
+  const [session] = manifest.sessions;
+  const assets = JSON.parse(await fs.readFile(path.join(root, manifest.assets_manifest), "utf8")).assets;
+  assert.equal(assets.length, includeTools ? 2 : 1);
+  const html = await fs.readFile(result.htmlIndexPath, "utf8");
+  const markdown = await fs.readFile(path.join(root, session.markdown_file), "utf8");
+  const doc = await JSZip.loadAsync(await fs.readFile(path.join(root, session.docx_file)));
+  const docText = await doc.file("word/document.xml").async("string");
+  for (const [encoded, expected] of [[USER_WEBP, true], [TOOL_WEBP, includeTools]]) {
+    const bytes = Buffer.from(encoded, "base64");
+    const sha = createHash("sha256").update(bytes).digest("hex");
+    const name = `${sha}.webp`;
+    assert.equal(html.includes(`<img src="assets/${name}"`), expected);
+    assert.equal(markdown.includes(`assets/${name})`), expected);
+    assert.equal(docText.includes(name), expected);
+    const asset = assets.find(entry => entry.sha256 === sha);
+    assert.equal(Boolean(asset), expected);
+    if (asset) {
+      assert.equal(asset.mime_type, "image/webp");
+      assert.deepEqual(await fs.readFile(path.join(root, asset.path)), bytes);
+    }
+  }
 }
 
 async function checkArchiveBranding(directory, row, source) {

@@ -1,4 +1,5 @@
 import path from "node:path";
+import { EventEmitter } from "node:events";
 
 export function createState() {
   const values = new Map();
@@ -23,6 +24,7 @@ export function createFakeVscode(overrides = {}) {
   const config = new Map(Object.entries(overrides.config || {}));
   const configScopes = overrides.configScopes || {};
   const vscode = {
+    ThemeIcon: class { constructor(id) { this.id = id; } },
     UIKind: { Desktop: 1, Web: 2 },
     TreeItemCollapsibleState: { None: 0 },
     ProgressLocation: { Notification: 15 },
@@ -46,6 +48,23 @@ export function createFakeVscode(overrides = {}) {
       showWarningMessage: async (message, ...actions) => { messages.push({ type: "warning", message, actions }); return overrides.warningSelector?.(message, actions); },
       showErrorMessage: async (message, ...actions) => { messages.push({ type: "error", message, actions }); return overrides.errorMessageHandler?.(message, actions); },
       showInformationMessage: async (message, ...actions) => { messages.push({ type: "info", message, actions }); return overrides.infoMessageHandler ? overrides.infoMessageHandler(message, actions) : overrides.infoAction; },
+      createQuickPick() {
+        const events = new EventEmitter();
+        const picker = {
+          value: "", activeItems: [], selectedItems: [],
+          onDidAccept(listener) { events.once("accept", listener); },
+          onDidHide(listener) { events.once("hide", listener); },
+          onDidTriggerItemButton(listener) { events.once("button", listener); },
+          async show() {
+            if (overrides.inspectQuickPick?.(picker, item => events.emit("button", { item }))) return;
+            const selected = await vscode.window.showQuickPick(picker.items, { placeHolder: picker.placeholder });
+            picker.selectedItems = selected ? [selected] : [];
+            events.emit(selected ? "accept" : "hide");
+          },
+          dispose() { events.removeAllListeners(); },
+        };
+        return picker;
+      },
       showQuickPick: async (items, options) => {
         quickPicks.push({ items, options });
         if (overrides.quickPickSelector) return overrides.quickPickSelector(items, options);

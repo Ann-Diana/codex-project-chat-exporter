@@ -39,6 +39,8 @@ Before any transcript is read, the export checks the profile (`complete` or `rea
 
 A `--project` export then reads each transcript only up to its first recorded working directory, and at most its first 16 MiB (plus one 64 KiB read-ahead chunk). A record counts as read within that part when its line break, or the end of the file, lies within it; a record cut by the limit is not parsed and is not treated as broken JSON. Only sessions whose working directory is found there and matches the selection are read completely. A session without a working directory in that part, because the limit is reached first or none is recorded, is not read again, whatever folder it is stored in. Each such session is counted once in `sessions_not_routed` (manifest, export result and README.txt) without being named, and only an `--all` export includes it. This also applies to a session of the selected project whose working directory first appears after 16 MiB.
 
+For a single-session project the VS Code picker prefers a recorded custom title, then a Claude-generated title, then the first direct user prompt. It uses hints from routing and up to 128 KiB of the remaining read budget for complete records at the beginning and end. A title recorded only in an uninspected section may be unavailable. Without a title it shows the folder name. Multi-session projects show the folder and count.
+
 The inventory keeps at most 1,024 distinct metadata values (session IDs, working directories, Claude Code versions, models) and 256 KiB of them per session. All sessions together may use 64 MiB: each kept session counts 512 bytes plus the UTF-8 length of everything kept for it (paths, IDs, title and the values above), about 1.5 KiB for a usual session. A larger inventory stops the export with `SESSION_METADATA_LIMIT` or `INVENTORY_METADATA_LIMIT`; nothing is shortened.
 
 ## Reading view mapping
@@ -51,8 +53,8 @@ The inventory keeps at most 1,024 distinct metadata values (session IDs, working
 | `user` with `isCompactSummary`; `system` `compact_boundary` | Compaction summary; Conversation compacted |
 | `user`/`assistant` with `isSidechain` | Subagent input; Subagent response; consecutive records of one message ID and agent are merged |
 | `assistant` text | Assistant; consecutive records of one message ID are merged, including whitespace-only parts |
-| Embedded Base64 images in user messages | Deduplicated local assets |
-| `tool_use`, `tool_result` (including their images) | Only with `--include-tools` |
+| Embedded Base64 images in user messages | Deduplicated assets regardless of **Include Tools**. WebP is shown in HTML and Markdown and listed as an attachment in Word and PDF. |
+| `tool_use`, `tool_result` (including their images) | Only with `--include-tools` (VS Code: **Include Tools**). This includes image previews returned by tools such as Read. |
 | `thinking`, `redacted_thinking` | Not shown |
 | Every other record type or content part | Not shown |
 

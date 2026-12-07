@@ -6,6 +6,18 @@ The latest published release is `v0.4.0`, dated 2026-09-23.
 
 ## Unreleased
 
+### VS Code extension candidate 0.2.37
+
+- Show the chat title for a single Claude Code session and the folder name and session count for a group. The full project path remains searchable and available from the info icon.
+
+### VS Code extension candidate 0.2.36
+
+- Show the folder name first in Claude Code project history. Hover over the info icon to read the full path, or search for any part of it.
+
+### VS Code extension candidate 0.2.35
+
+- Preserve embedded WebP attachments in the asset folder and preview them in HTML and Markdown. Word and PDF list the exported asset filename. Clarify when Claude Code tool previews require **Include Tools**.
+
 ### VS Code extension candidate 0.2.34
 
 - Rename the product to **Codex & Claude Code Chat Exporter** and the VS Code sidebar to **Chat Exporter**. Update archive headings and document properties for both sources. Existing extension, command and configuration IDs stay compatible.

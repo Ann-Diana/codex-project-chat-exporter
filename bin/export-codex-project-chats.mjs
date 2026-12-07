@@ -20,6 +20,7 @@ import {
 import {
   AssetStoreError,
   DeduplicatedAssetStore,
+  embeddedImagePrefixMimeType,
   probeHardLinkSupport,
 } from "../lib/asset-store.mjs";
 import {
@@ -4048,15 +4049,14 @@ function inspectUnprefixedEmbeddedImage(value) {
       if (sawPadding) return null;
     }
     encodedLength += 1;
-    if (prefix.length < 24) prefix += character;
+    if (prefix.length < 32) prefix += character;
   }
   if (!encodedLength || encodedLength % 4 === 1 || (padding > 0 && encodedLength % 4 !== 0)) return null;
   let signature;
   try { signature = Buffer.from(prefix, "base64"); } catch { return null; }
-  const png = signature.length >= 8 && signature[0] === 0x89 && signature[1] === 0x50 && signature[2] === 0x4e && signature[3] === 0x47 && signature[4] === 0x0d && signature[5] === 0x0a && signature[6] === 0x1a && signature[7] === 0x0a;
-  const jpeg = signature.length >= 3 && signature[0] === 0xff && signature[1] === 0xd8 && signature[2] === 0xff;
-  if (!png && !jpeg) return null;
-  return { bytes: Math.max(0, Math.floor((encodedLength * 3) / 4) - padding), mediaType: png ? "image/png" : "image/jpeg" };
+  const mediaType = embeddedImagePrefixMimeType(signature);
+  if (!mediaType) return null;
+  return { bytes: Math.max(0, Math.floor((encodedLength * 3) / 4) - padding), mediaType };
 }
 
 function estimateBase64Bytes(value, start = 0) {

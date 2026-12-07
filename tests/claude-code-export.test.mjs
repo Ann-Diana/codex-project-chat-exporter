@@ -24,6 +24,7 @@ import {
   guardStreamErrors,
   inventoryEntryBytes,
   listClaudeCodeProjects,
+  listRoutableClaudeProjects,
   removeCreatedEmptyOutput,
   renderSessionMessages,
   scanSessionForReading,
@@ -707,7 +708,7 @@ test("timestamps are compared with every supported fractional digit", async () =
 // Records every read of a file below root: fs.createReadStream (transcript
 // streams and hashing), fs/promises open in read mode and readFile. The
 // returned streams keep their bytesRead for later inspection.
-async function withSourceReads(root, action) {
+async function withSourceReads(root, action, { measureWindows = false } = {}) {
   const canonical = normalizeForCompare(root);
   const inside = (file) => typeof file === "string" && normalizeForCompare(path.resolve(file)).startsWith(`${canonical}${path.sep}`);
   const reads = [];
@@ -719,9 +720,20 @@ async function withSourceReads(root, action) {
     if (inside(file)) reads.push({ file: path.resolve(file), stream });
     return stream;
   });
-  const openSpy = mock.method(fs, "open", function (file, flags = "r", ...rest) {
-    if (inside(file) && String(flags).startsWith("r")) reads.push({ file: path.resolve(file) });
-    return originalOpen.call(this, file, flags, ...rest);
+  const openSpy = mock.method(fs, "open", async function (file, flags = "r", ...rest) {
+    const probe = { file: path.resolve(String(file)), bytes: 0 };
+    const tracked = inside(file) && String(flags).startsWith("r");
+    if (tracked) reads.push(probe);
+    const handle = await originalOpen.call(this, file, flags, ...rest);
+    if (measureWindows && tracked) {
+      const read = handle.read.bind(handle);
+      handle.read = async (...args) => {
+        const result = await read(...args);
+        probe.bytes += result.bytesRead;
+        return result;
+      };
+    }
+    return handle;
   });
   const readFileSpy = mock.method(fs, "readFile", function (file, ...rest) {
     if (inside(file)) reads.push({ file: path.resolve(file) });
@@ -1525,6 +1537,58 @@ function paddingLines(totalBytes, tag) {
   }
   return lines.join("");
 }
+
+test("Claude history titles use complete bounded records and never select a project", async () => {
+  const root = await tempRoot("claude-picker-titles-");
+  try {
+    const dir = path.join(root, "projects", "synthetic");
+    await fs.mkdir(dir, { recursive: true });
+    const write = async (n, cwd, records) => {
+      const sessionId = "aaaaaaaa-2222-4222-8222-" + String(n).padStart(12, "0");
+      const file = path.join(dir, sessionId + ".jsonl");
+      await writeJsonl(file, [{ type: "user", cwd, sessionId, message: { content: "Opening prompt" } }, ...records]);
+      return file;
+    };
+    const custom = customTitle => ({ type: "custom-title", customTitle });
+    const ai = aiTitle => ({ type: "ai-title", aiTitle });
+    const padding = { type: "file-history-snapshot", note: "x".repeat(512 * 1024) };
+    const longFile = await write(1, "/one", [custom("Early title"), padding, custom("Final rename"), ai("Later generated title")]);
+    await write(2, "/two", [ai("Generated only")]);
+    await write(3, "/group", [custom("First chat")]);
+    await write(4, "/group", [custom("Second chat")]);
+    await write(5, "/middle", [padding, custom("Outside both windows"), padding]);
+    await write(6, "/masked", [ai("Synthetic Bearer " + "X".repeat(40))]);
+    const list = (options = {}) => listRoutableClaudeProjects({ claudeHome: root, ...options });
+    const { result, reads } = await withSourceReads(dir, () => list(), { measureWindows: true });
+    assert.ifError(result.error);
+    const byPath = new Map(result.value.map(project => [project.cwd, project]));
+    assert.equal(byPath.get("/one").sessionTitle, "Final rename");
+    assert.equal(byPath.get("/two").sessionTitle, "Generated only");
+    assert.equal(byPath.get("/middle").sessionTitle, "Opening prompt");
+    assert.equal(byPath.get("/masked").sessionTitle, "Synthetic Bearer <REDACTED>");
+    assert.equal(byPath.get("/group").sessionCount, 2);
+    assert.equal(Object.hasOwn(byPath.get("/group"), "sessionTitle"), false);
+    assert.equal(reads.filter(read => !read.stream).length, 4, "only singleton transcripts receive title windows");
+    const physical = reads.filter(probe => probe.file === longFile);
+    assert.equal(physical.find(probe => !probe.stream).bytes, 128 * 1024);
+    const budget = 160 * 1024;
+    const reduced = await withSourceReads(dir, () => list({ maxRouteReadBytes: budget }), { measureWindows: true });
+    assert.ifError(reduced.result.error);
+    const total = reduced.reads.filter(probe => probe.file === longFile)
+      .reduce((n, probe) => n + (probe.stream?.bytesRead ?? probe.bytes), 0);
+    assert.ok(total <= budget, "routing, physical read-ahead and extra title reads share the allowance");
+    assert.equal(reduced.result.value.find(project => project.cwd === "/one").sessionTitle, "Final rename");
+    const { result: limited, reads: smallReads } = await withSourceReads(dir, () => list({ maxRouteReadBytes: 512 }));
+    assert.ifError(limited.error);
+    assert.equal(limited.value.find(project => project.cwd === "/one").sessionTitle, "Opening prompt");
+    assert.equal(smallReads.filter(read => read.file === longFile).length, 1, "read-ahead consumed the allowance; no extra title read");
+    const plain = await list({ includeSessionTitles: false });
+    assert.ok(plain.every(project => !Object.hasOwn(project, "sessionTitle")));
+    assert.equal(plain.find(project => project.cwd === "/one").binding, byPath.get("/one").binding);
+  } finally {
+    await fs.rm(root, { recursive: true, force: true });
+  }
+});
 
 test("the routing budget reads every record whose line ends within it", async () => {
   const root = await tempRoot("claude-route-budget-");

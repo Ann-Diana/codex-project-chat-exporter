@@ -148,6 +148,6 @@ Install a supported Node.js 22 or 24 runtime or use the Windows wrapper. The wra
 
 ## Does it restore sessions or export cloud-only chats?
 
-No. There is no import or validated Codex roundtrip. The exporter handles only locally stored Codex session files and does not export ordinary ChatGPT web conversations or cloud-only tasks without a local session.
+No. There is no import or validated Codex roundtrip. The exporter reads local Codex and Claude Code sessions. Ordinary ChatGPT web conversations and cloud-only sessions without a local transcript are outside its scope.
 
 See [archive format version 1](docs/archive-format-v1.md) for the exact import boundary.

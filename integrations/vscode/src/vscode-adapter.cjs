@@ -187,16 +187,19 @@ function createExtensionAdapter(vscode, injected = {}) {
       workspacePath = await getLocalWorkspacePath();
       if (!workspacePath) return null;
     }
-    const controller = new AbortController();
-    const projects = await vscode.window.withProgress({ location: vscode.ProgressLocation.Notification, title: "Finding Claude Code projects", cancellable: true }, async (_progress, token) => {
-      const cancellation = token?.onCancellationRequested?.(() => controller.abort());
-      try {
-        if (token?.isCancellationRequested) controller.abort();
-        return await exporter.listRoutableClaudeProjects({ claudeHome, outputBase, abortSignal: controller.signal });
-      } finally {
-        cancellation?.dispose?.();
-      }
-    });
+    function findProjects(includeSessionTitles) {
+      const controller = new AbortController();
+      return vscode.window.withProgress({ location: vscode.ProgressLocation.Notification, title: "Finding Claude Code projects", cancellable: true }, async (_progress, token) => {
+        const cancellation = token?.onCancellationRequested?.(() => controller.abort());
+        try {
+          if (token?.isCancellationRequested) controller.abort();
+          return await exporter.listRoutableClaudeProjects({ claudeHome, outputBase, includeSessionTitles, abortSignal: controller.signal });
+        } finally {
+          cancellation?.dispose?.();
+        }
+      });
+    }
+    let projects = await findProjects(scope !== "project");
     let selected;
     if (scope === "project") {
       const workspaceKey = exporter.claudeProjectIdentity(workspacePath);
@@ -207,6 +210,7 @@ function createExtensionAdapter(vscode, injected = {}) {
         const action = await vscode.window.showWarningMessage("No recorded Claude Code project matches the current workspace.", ...(projects.length ? [history] : []), all);
         if (action === all) return { ...prepared, scopeOptions: { scope: "all" } };
         if (action !== history) return null;
+        projects = await findProjects(true);
       }
     }
     if (!selected) {
@@ -215,17 +219,55 @@ function createExtensionAdapter(vscode, injected = {}) {
         return null;
       }
       const show = value => exporter.displayField(value, character => character === "$" || character === "\uFFFD");
-      const items = projects.map(project => ({ label: show(project.cwd), description: formatSessionCount(project.sessionCount), project }));
-      const picked = await vscode.window.showQuickPick(items, { placeHolder: "Choose a project folder from Claude Code history" });
+      const items = projects.map(project => {
+        const pathStyle = project.cwd.startsWith("/") ? path.posix : path.win32;
+        const fullPath = show(project.cwd);
+        const folder = show(pathStyle.basename(project.cwd) || project.cwd);
+        const count = formatSessionCount(project.sessionCount);
+        const heading = project.sessionCount === 1 ? (show(project.sessionTitle || "") || folder) : folder + " · " + count;
+        return {
+          label: heading === fullPath ? fullPath : `${heading}  ·  ${fullPath}`,
+          description: project.sessionCount === 1 ? count : undefined,
+          buttons: [{ iconPath: new vscode.ThemeIcon("info"), tooltip: fullPath }],
+          project,
+        };
+      });
+      const picked = await pickClaudeHistoryItem(items);
       if (!items.includes(picked)) return null;
       selected = picked.project;
       const current = localWorkspacePathsForComparison();
       if (current.length && !current.some(folder => exporter.claudeProjectIdentity(folder) === exporter.claudeProjectIdentity(selected.cwd))) {
-        const action = await vscode.window.showWarningMessage(`Export ${formatSessionCount(selected.sessionCount)} recorded under ${picked.label}? This differs from the current workspace folder.`, { modal: true }, "Export recorded sessions");
+        const action = await vscode.window.showWarningMessage(`Export ${formatSessionCount(selected.sessionCount)} recorded under ${show(selected.cwd)}? This differs from the current workspace folder.`, { modal: true }, "Export recorded sessions");
         if (action !== "Export recorded sessions") return null;
       }
     }
     return { ...prepared, scopeOptions: { scope: "project", project: selected.cwd, expectedProjectBinding: selected.binding } };
+  }
+
+  async function pickClaudeHistoryItem(items) {
+    let filter = "";
+    let inspected;
+    while (true) {
+      const picker = vscode.window.createQuickPick();
+      try {
+        picker.placeholder = "Choose a project folder from Claude Code history";
+        picker.items = items;
+        picker.value = filter;
+        if (inspected) picker.activeItems = [inspected];
+        const action = await new Promise(resolve => {
+          picker.onDidAccept(() => resolve({ selected: picker.selectedItems[0] }));
+          picker.onDidHide(() => resolve({}));
+          picker.onDidTriggerItemButton(({ item }) => resolve({ inspect: item }));
+          picker.show();
+        });
+        if (!action.inspect) return action.selected;
+        inspected = action.inspect;
+        filter = picker.value;
+      } finally {
+        picker.dispose();
+      }
+      await vscode.window.showInformationMessage("Recorded project path", { modal: true, detail: inspected.buttons[0].tooltip });
+    }
   }
 
   async function resolveInteractiveSelection(context, scope) {

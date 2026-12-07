@@ -62,7 +62,7 @@ If the base path is occupied by a file or a file conflict occurs inside a runnin
 ### Scopes
 
 - **Current Workspace** matches the open local folder against stored `cwd` metadata by exact path identity. It does not inspect arbitrary workspace files or fall back to fuzzy matching.
-- **Project from Codex history…** or **Project from Claude Code history…** selects an exact recorded path from the chosen source even when the former folder no longer exists.
+- **Project from Codex history…** or **Project from Claude Code history…** selects an exact recorded path from the chosen source even when the former folder no longer exists. Claude Code history shows the chat title for a single session when available, or the folder name and count for several. Search any part of the path or hover over the info icon to read it.
 - **All Sessions** includes the selected source’s local sessions, including active and archived sessions for Codex. Claude Code project selection uses the first working directory found within the routing limit; All Sessions also includes unrouted transcripts.
 
 ### Profiles and formats
@@ -71,7 +71,7 @@ If the base path is occupied by a file or a file conflict occurs inside a runnin
 - **Readable export** includes readable views, manifests and assets without new Raw snapshots.
 - **Source snapshots** (Codex only) preserves verified Raw JSONL with a reduced HTML index and no Markdown transcripts.
 
-DOCX, PDF or both can be added to any profile. Both document formats are rendered directly from the shared document model; PDF is not converted from DOCX. Selected PNG and JPEG images appear inline and are also preserved in the deduplicated asset folder.
+DOCX, PDF or both can be added to any profile. Both document formats are rendered directly from the shared document model; PDF is not converted from DOCX. PNG and JPEG appear inline. WebP is preserved in the asset folder, shown in Markdown and HTML, and listed by filename in Word and PDF.
 
 ## Visual flow
 
@@ -97,7 +97,7 @@ DOCX, PDF or both can be added to any profile. Both document formats are rendere
 - **Codex Home** (`codexProjectChatExporter.codexHome`) – optional absolute local Codex data directory. If empty, the extension uses `CODEX_HOME` or the default `.codex` folder.
 - **Claude Home** (`codexProjectChatExporter.claudeHome`) – optional absolute local Claude Code data directory. Defaults to `CLAUDE_CONFIG_DIR` or the local `.claude` folder.
 - **Path Style** (Codex only) (`codexProjectChatExporter.pathStyle`) – short Windows-friendly paths or longer readable names.
-- **Include Tools** (`codexProjectChatExporter.includeTools`) – disabled by default; includes potentially sensitive Tool, Browser and `view_image` records plus selected assets in readable outputs. Raw JSONL remains unchanged.
+- **Include Tools** (`codexProjectChatExporter.includeTools`) – off by default. Enable it for potentially sensitive tool calls, results and assets, including Browser, `view_image` and Claude Code previews stored in tool results. Images embedded in your own messages are included either way. Raw JSONL stays byte-identical.
 - **Diagnostic Output** (`codexProjectChatExporter.diagnosticOutput`) – writes message-free, path-redacted timing information for a troubleshooting run.
 
 Output Directory, Codex Home and Claude Home accept only absolute local paths. Web, remote, UNC and Windows device locations are rejected. A mapped drive can still be network-backed without being reliably identifiable as such.

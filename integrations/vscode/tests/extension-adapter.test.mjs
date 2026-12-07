@@ -123,12 +123,12 @@ const extensionPackage = JSON.parse(await fsp.readFile(path.resolve(path.dirname
   ]);
   assert.equal("codexProjectChatExporter.includeOriginalJsonl" in extensionPackage.contributes.configuration.properties, false);
   assert.equal("codexProjectChatExporter.exportProfile" in extensionPackage.contributes.configuration.properties, false);
-  assert.equal(extensionPackage.version, "0.2.34", "the Marketplace candidate must install as a distinguishable extension version");
+  assert.equal(extensionPackage.version, "0.2.37", "the Marketplace candidate must install as a distinguishable extension version");
   assert.equal(extensionPackage.contributes.configuration.properties["codexProjectChatExporter.diagnosticOutput"].default, false);
   assert.equal(extensionPackage.contributes.configuration.properties["codexProjectChatExporter.outputDirectory"].scope, "machine");
   assert.equal(extensionPackage.contributes.configuration.properties["codexProjectChatExporter.codexHome"].scope, "machine");
   assert.equal(extensionPackage.contributes.configuration.properties["codexProjectChatExporter.includeTools"].scope, "application");
-  assert.equal(extensionPackage.contributes.configuration.properties["codexProjectChatExporter.includeTools"].description, "Include potentially sensitive Tool, Browser and view_image content and their assets in Markdown, HTML, DOCX and PDF reading views. When disabled, those records and assets are excluded from reading views.");
+  assert.equal(extensionPackage.contributes.configuration.properties["codexProjectChatExporter.includeTools"].description, "Include potentially sensitive tool calls, results and their assets in reading views (including Browser and view_image). Enable this to export Claude Code previews stored in tool results. Images embedded in your own messages are included with either setting.");
   assert.deepEqual(Object.fromEntries(Object.entries(extensionPackage.contributes.configuration.properties).map(([key, value]) => [key, value.default])), {
     "codexProjectChatExporter.outputDirectory": "",
     "codexProjectChatExporter.codexHome": "",
@@ -157,14 +157,14 @@ const extensionPackage = JSON.parse(await fsp.readFile(path.resolve(path.dirname
 {
   const buildTemp = await fsp.realpath(await fsp.mkdtemp(path.join(os.tmpdir(), "codex-vsix-build-success-")));
   const distDir = path.join(buildTemp, "dist");
-  const currentCandidate = path.join(distDir, "codex-project-chat-exporter-vscode-0.2.34.vsix");
+  const currentCandidate = path.join(distDir, "codex-project-chat-exporter-vscode-0.2.37.vsix");
   await fsp.mkdir(distDir, { recursive: true });
   await fsp.writeFile(currentCandidate, "previous candidate", "utf8");
   const result = await buildVsix({
     distDir,
     archiveWriter: async ({ archivePath }) => fsp.writeFile(archivePath, "synthetic VSIX", "utf8"),
   });
-  assert.equal(path.basename(result.vsixPath), "codex-project-chat-exporter-vscode-0.2.34.vsix");
+  assert.equal(path.basename(result.vsixPath), "codex-project-chat-exporter-vscode-0.2.37.vsix");
   assert.equal(await fsp.readFile(result.vsixPath, "utf8"), "synthetic VSIX", "the exact canonical candidate may be replaced in a controlled publication step");
   assert.equal((await fsp.stat(result.vsixPath)).isFile(), true);
   assert.equal(await fsp.stat(result.stage).then(() => true, () => false), false, "successful builds must remove their stage directory");
@@ -2745,6 +2745,46 @@ for (const allow of [false, true]) {
   for (const overrides of [{ isTrusted: false }, { remoteName: "ssh-remote" }, { configScopes: { claudeHome: { workspaceValue: home } } }]) {
     const { run } = await setup(overrides, {});
     await assert.rejects(run, /untrusted|Remote|User settings/);
+  }
+  {
+    const parent = "C:\\Users\\Synthetic\\" + "long-folder\\".repeat(10);
+    const paths = [parent + "alpha\\Target", parent + "beta\\Target", "/posix/folder\\name", "C:\\", "/"];
+    const projects = paths.map(cwd => ({ cwd, sessionCount: 1 }));
+    projects[0].sessionTitle = "Same chat title";
+    projects[1].sessionTitle = "Same chat title";
+    projects[2].sessionCount = 3;
+    projects[2].sessionTitle = "Must not label a group";
+    let inspected = false;
+    const { run, fake, context } = await setup({
+      inspectQuickPick(picker, press) {
+        if (inspected) {
+          assert.equal(picker.value, "beta");
+          assert.equal(picker.activeItems[0].project, projects[1]);
+          return false;
+        }
+        inspected = true;
+        const expectedNames = ["Same chat title", "Same chat title", "folder\\name · 3 sessions", "C:\\", "/"];
+        for (const [i, item] of picker.items.entries()) {
+          assert.equal(item.buttons[0].tooltip, paths[i]);
+          assert.equal(item.buttons[0].iconPath.id, "info");
+          assert.equal(item.label.split("  ·  ")[0], expectedNames[i]);
+          assert.ok(item.label.includes(paths[i]), "the full path must remain searchable");
+        }
+        picker.value = "beta";
+        press(picker.items[1]);
+        return true;
+      },
+      quickPickSelector(items, { placeHolder }) {
+        if (placeHolder === "Choose a project folder from Claude Code history") return undefined;
+        return items.find(item => item.source === "claude-code" || item.scope === "recorded-project");
+      },
+    }, { ...claude, listRoutableClaudeProjects: async () => projects });
+    assert.equal(await run(), undefined);
+    assert.ok(inspected);
+    assert.deepEqual(fake.messages.filter(message => message.type === "info").map(message => message.actions),
+      [[{ modal: true, detail: paths[1] }]]);
+    assert.equal(context.globalState.get(STATE_LAST_SUCCESS), undefined);
+    assert.deepEqual(await fsp.readdir(base), []);
   }
   const opts = await setup({ warningSelector: (_, actions) => actions.find(a => a === "All Claude Code sessions") });
   assert.equal((await opts.run()).exportedSessionCount, 1);
