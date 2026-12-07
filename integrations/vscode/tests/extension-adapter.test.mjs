@@ -110,10 +110,10 @@ const extensionPackage = JSON.parse(await fsp.readFile(path.resolve(path.dirname
     openSettings: "codexArchive.openSettings",
   }, "existing internal command IDs must remain stable");
   assert.deepEqual(extensionPackage.contributes.commands.map(({ command, title }) => ({ command, title })), [
-    { command: COMMANDS.exportMenu, title: "Codex Export: Export…" },
-    { command: COMMANDS.openLatestArchive, title: "Codex Export: Open Latest Export" },
-    { command: COMMANDS.openExportFolder, title: "Codex Export: Open Export Folder" },
-    { command: COMMANDS.openSettings, title: "Codex Export: Extension Settings" },
+    { command: COMMANDS.exportMenu, title: "Chat Exporter: Export…" },
+    { command: COMMANDS.openLatestArchive, title: "Chat Exporter: Open Latest Export" },
+    { command: COMMANDS.openExportFolder, title: "Chat Exporter: Open Export Folder" },
+    { command: COMMANDS.openSettings, title: "Chat Exporter: Extension Settings" },
   ], "exactly four Codex Export commands should be visible in extension metadata");
   assert.deepEqual(extensionPackage.activationEvents, [...Object.values(COMMANDS).map((command) => `onCommand:${command}`), `onView:${SIDEBAR_VIEW}`]);
   assert.deepEqual(EXPORT_PROFILES.map(({ label, profile }) => ({ label, profile })), [
@@ -123,7 +123,7 @@ const extensionPackage = JSON.parse(await fsp.readFile(path.resolve(path.dirname
   ]);
   assert.equal("codexProjectChatExporter.includeOriginalJsonl" in extensionPackage.contributes.configuration.properties, false);
   assert.equal("codexProjectChatExporter.exportProfile" in extensionPackage.contributes.configuration.properties, false);
-  assert.equal(extensionPackage.version, "0.2.33", "the Marketplace candidate must install as a distinguishable extension version");
+  assert.equal(extensionPackage.version, "0.2.34", "the Marketplace candidate must install as a distinguishable extension version");
   assert.equal(extensionPackage.contributes.configuration.properties["codexProjectChatExporter.diagnosticOutput"].default, false);
   assert.equal(extensionPackage.contributes.configuration.properties["codexProjectChatExporter.outputDirectory"].scope, "machine");
   assert.equal(extensionPackage.contributes.configuration.properties["codexProjectChatExporter.codexHome"].scope, "machine");
@@ -157,14 +157,14 @@ const extensionPackage = JSON.parse(await fsp.readFile(path.resolve(path.dirname
 {
   const buildTemp = await fsp.realpath(await fsp.mkdtemp(path.join(os.tmpdir(), "codex-vsix-build-success-")));
   const distDir = path.join(buildTemp, "dist");
-  const currentCandidate = path.join(distDir, "codex-project-chat-exporter-vscode-0.2.33.vsix");
+  const currentCandidate = path.join(distDir, "codex-project-chat-exporter-vscode-0.2.34.vsix");
   await fsp.mkdir(distDir, { recursive: true });
   await fsp.writeFile(currentCandidate, "previous candidate", "utf8");
   const result = await buildVsix({
     distDir,
     archiveWriter: async ({ archivePath }) => fsp.writeFile(archivePath, "synthetic VSIX", "utf8"),
   });
-  assert.equal(path.basename(result.vsixPath), "codex-project-chat-exporter-vscode-0.2.33.vsix");
+  assert.equal(path.basename(result.vsixPath), "codex-project-chat-exporter-vscode-0.2.34.vsix");
   assert.equal(await fsp.readFile(result.vsixPath, "utf8"), "synthetic VSIX", "the exact canonical candidate may be replaced in a controlled publication step");
   assert.equal((await fsp.stat(result.vsixPath)).isFile(), true);
   assert.equal(await fsp.stat(result.stage).then(() => true, () => false), false, "successful builds must remove their stage directory");
@@ -1674,7 +1674,7 @@ for (const outcome of ["dismiss", "cancel", "remote", "relative", "network", "di
 
 function completedChild(context, base) {
   const directory = context.globalState.get(STATE_LAST_SUCCESS)?.outputDirectory;
-  return directory && path.dirname(directory) === base && path.basename(directory).startsWith("Codex-Export_") ? directory : null;
+  return directory && path.dirname(directory) === base && path.basename(directory).startsWith("Chat-Export_") ? directory : null;
 }
 
 // UX-01: first collision with empty state, using the registered command and real
@@ -2793,7 +2793,7 @@ for (const allow of [false, true]) {
     const pad = n => String(n).padStart(2, "0");
     const day = [time.getFullYear(), pad(time.getMonth() + 1), pad(time.getDate())].join("-");
     const clock = [time.getHours(), time.getMinutes(), time.getSeconds()].map(pad).join("-");
-    const child = path.join(collisionBase, "Codex-Export_" + day + "_" + clock);
+    const child = path.join(collisionBase, "Chat-Export_" + day + "_" + clock);
     occupied.add(child);
     await fsp.mkdir(child, { recursive: true });
     await fsp.writeFile(path.join(child, "manifest.json"), "foreign manifest");

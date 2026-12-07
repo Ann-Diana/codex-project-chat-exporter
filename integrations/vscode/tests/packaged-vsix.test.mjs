@@ -993,11 +993,15 @@ test("regular VSIX builds are byte-identical and their packaged runtime exports 
     const vsixManifest = xml2js(await zip.file("extension.vsixmanifest").async("string"), { compact: false, alwaysChildren: true });
     const packagedExtensionManifest = JSON.parse(await zip.file("extension/package.json").async("string"));
     assertMarketplaceLinkProperties(vsixManifest, packagedExtensionManifest);
+    const displayName = "Codex & Claude Code Chat Exporter";
+    assert.equal(packagedExtensionManifest.displayName, displayName);
+    assert.equal(packagedExtensionManifest.contributes.configuration.title, displayName);
+    assert.equal(collectElements(vsixManifest, "DisplayName")[0].elements[0].text, displayName);
     const identities = collectElements(vsixManifest, "Identity");
     assert.equal(identities.length, 1);
     assert.deepEqual(
       { id: identities[0].attributes.Id, publisher: identities[0].attributes.Publisher, version: identities[0].attributes.Version },
-      { id: "codex-project-chat-exporter-vscode", publisher: "ann-diana", version: "0.2.33" },
+      { id: "codex-project-chat-exporter-vscode", publisher: "ann-diana", version: "0.2.34" },
     );
     const changelogAssets = collectElements(vsixManifest, "Asset")
       .filter((element) => element.attributes?.Type === "Microsoft.VisualStudio.Services.Content.Changelog");
@@ -1020,8 +1024,8 @@ test("regular VSIX builds are byte-identical and their packaged runtime exports 
       assert.ok(extension ? defaults.has(extension) : overrides.has(`/${file.name}`), `missing content type: ${file.name}`);
     }
     const sidebar = packagedExtensionManifest.contributes.viewsContainers.activitybar;
-    assert.deepEqual(sidebar, [{ id: "codexArchive", title: "Codex Exporter", icon: "images/exporter.svg" }]);
-    assert.deepEqual(packagedExtensionManifest.contributes.views.codexArchive, [{ id: "codexArchive.actions", name: "Codex Exporter", icon: "images/exporter.svg" }]);
+    assert.deepEqual(sidebar, [{ id: "codexArchive", title: "Chat Exporter", icon: "images/exporter.svg" }]);
+    assert.deepEqual(packagedExtensionManifest.contributes.views.codexArchive, [{ id: "codexArchive.actions", name: "Chat Exporter", icon: "images/exporter.svg" }]);
     const svgBytes = await zip.file("extension/images/exporter.svg").async("nodebuffer");
     assert.deepEqual(svgBytes, await fs.readFile(path.join(extensionRoot, "images", "exporter.svg")));
     const svg = xml2js(svgBytes.toString("utf8"), { compact: false, alwaysChildren: true });
@@ -1039,14 +1043,14 @@ test("regular VSIX builds are byte-identical and their packaged runtime exports 
     assert.equal(elementText(collectElements(vsixManifest, "Categories")[0]), extensionPackage.categories.join(","));
     assert.equal(elementText(collectElements(vsixManifest, "Tags")[0]), extensionPackage.keywords.join(","));
     assert.ok(extensionPackage.keywords.length <= 30);
-    assert.equal(extensionPackage.version, "0.2.33");
+    assert.equal(extensionPackage.version, "0.2.34");
     assert.equal(extensionPackage.name, "codex-project-chat-exporter-vscode");
     assert.equal(extensionPackage.publisher, "ann-diana");
     assert.equal(extensionPackage.pricing, "Free");
     assert.ok(extensionPackage.description.includes("DOCX") && extensionPackage.description.includes("PDF"));
     assert.equal(rootPackage.version, "0.4.0");
     const publicImages = new Map([
-      ["codex-project-chat-exporter-hero.png", "36a0a0923c97c040d85d16e9584a80b997c8b265d93a5d8cb7a01b08c07dd311"],
+      ["codex-project-chat-exporter-hero.png", "61fb3a031cef1976be118648c97e6519b5cf54b1c8fdc9e38d507a467f96ad51"],
       ["01-scope-picker.png", "78ba8cf95d07d48be0eb06a773ac702aac02d3155a760aaf0da664f7646ab5b0"],
       ["02-project-history-picker.png", "437b751ede0c909e6b188b0dfaddaffc066d87ba4b7f1ee3f7e9f64463c31fd5"],
       ["03-document-format-picker.png", "5167954996b948e269b8db5c3236f5297fb81ecfd6128f9c25542862254c91bf"],

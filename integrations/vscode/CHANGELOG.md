@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.2.34 – Unreleased
+
+- Rename the product to **Codex & Claude Code Chat Exporter** and the VS Code sidebar to **Chat Exporter**. Update archive headings and document properties for both sources. Existing extension, command and configuration IDs stay compatible.
+
 ## 0.2.33 – Unreleased
 
 - Choose Codex or Claude Code before selecting the workspace, a recorded project or all local sessions. Claude Code uses the Complete or Readable profile with optional DOCX and PDF, and supports a user-configured local home.

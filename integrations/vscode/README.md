@@ -1,4 +1,4 @@
-# Codex Project Chat Exporter for Visual Studio Code
+# Codex & Claude Code Chat Exporter for Visual Studio Code
 
 Export your local OpenAI Codex and Claude Code conversations to Markdown, HTML, editable Word documents and searchable PDFs.
 
@@ -12,10 +12,10 @@ Choose your current workspace, a previous project or all local sessions. Keep th
 [![Tests](https://img.shields.io/github/actions/workflow/status/Ann-Diana/codex-project-chat-exporter/test.yml?branch=main&style=flat-square&label=tests)](https://github.com/Ann-Diana/codex-project-chat-exporter/actions/workflows/test.yml)
 
 <p>
-  <img src="images/codex-project-chat-exporter-hero.png" alt="Illustration of Codex chat windows being exported" width="820">
+  <img src="images/codex-project-chat-exporter-hero.png" alt="Chat export illustration with Word, PDF, Markdown, HTML, JSONL and assets" width="820">
 </p>
 
-> **Open Codex Exporter → Export… → choose Codex or Claude Code, scope and profile → Add DOCX and PDF → choose a base folder.**
+> **Open Chat Exporter → Export… → choose Codex or Claude Code, scope and profile → Add DOCX and PDF → choose a base folder.**
 
 DOCX and PDF are generated directly on your computer, without Word or LibreOffice. Local Codex or Claude Code session files are required; ordinary ChatGPT web conversations and cloud-only tasks are outside the supported scope.
 
@@ -46,12 +46,12 @@ code --install-extension "C:\path\to\codex-project-chat-exporter-vscode-<version
 
 ## Export
 
-Open **Codex Exporter** in the Activity Bar and select **Export…**, or run **Codex Export: Export…**. Choose:
+Open **Chat Exporter** in the Activity Bar and select **Export…**, or run **Chat Exporter: Export…**. Choose:
 
 1. **Source and scope** – choose Codex or Claude Code, then Current Workspace, a project from its history or All Sessions.
 2. **Profile** – Complete export, Readable export or, for Codex, Source snapshots.
 3. **Document formats** – standard formats only, DOCX, PDF or both.
-4. **Base folder** – each export creates a new subfolder, for example `Codex-Export_2026-11-29_15-30-00`. If the name already exists, the exporter adds a unique suffix and starts the export without overwriting existing files.
+4. **Base folder** – each export creates a new subfolder, for example `Chat-Export_2026-11-29_15-30-00`. If the name already exists, the exporter adds a unique suffix and starts the export without overwriting existing files.
 
 When a different recorded project path is selected, the extension asks for confirmation before continuing. Cancelling a picker creates no export and does not replace the last successful export state. The dated subfolder is created after source selection and path checks. Both open commands use the latest completed subfolder.
 
@@ -62,7 +62,7 @@ If the base path is occupied by a file or a file conflict occurs inside a runnin
 ### Scopes
 
 - **Current Workspace** matches the open local folder against stored `cwd` metadata by exact path identity. It does not inspect arbitrary workspace files or fall back to fuzzy matching.
-- **Project from Codex history…** selects an exact recorded path even when the former folder no longer exists.
+- **Project from Codex history…** or **Project from Claude Code history…** selects an exact recorded path from the chosen source even when the former folder no longer exists.
 - **All Sessions** includes the selected source’s local sessions, including active and archived sessions for Codex. Claude Code project selection uses the first working directory found within the routing limit; All Sessions also includes unrouted transcripts.
 
 ### Profiles and formats
@@ -104,19 +104,19 @@ Output Directory, Codex Home and Claude Home accept only absolute local paths. W
 
 ## Commands
 
-- **Codex Export: Export…**
-- **Codex Export: Open Latest Export**
-- **Codex Export: Open Export Folder**
-- **Codex Export: Extension Settings**
+- **Chat Exporter: Export…**
+- **Chat Exporter: Open Latest Export**
+- **Chat Exporter: Open Export Folder**
+- **Chat Exporter: Extension Settings**
 
-All four actions are also available in the native **Codex Exporter** sidebar. Its bundled monochrome Activity Bar icon follows the VS Code theme.
+All four actions are also available in the native **Chat Exporter** sidebar. Its bundled monochrome Activity Bar icon follows the VS Code theme.
 
 The open commands use only the last successfully completed export and revalidate the local target before opening it.
 
 ## Privacy and safety
 
 - No telemetry, uploader or application-level remote content fetch is included.
-- The extension reads local Codex session stores and the configured session index, not arbitrary workspace files.
+- The extension reads the selected local session store and, for Codex, its session index, not arbitrary workspace files.
 - Exports can contain private messages, usernames, paths, source code, tool output and attachments. Review every generated file before sharing.
 - The output channel displays local export paths.
 - Raw JSONL is source-faithful and is not automatically safe to share.
@@ -128,7 +128,7 @@ The export progress notification is cancellable. A cancellation before publicati
 
 ## Tested scope and limits
 
-Manual acceptance covers local VS Code Desktop on Windows with local `file:` workspaces and local Codex session data. Remote and web Extension Hosts are not supported. Linux and macOS desktop use is not explicitly blocked, but manual acceptance is not claimed.
+Manual acceptance covers local VS Code Desktop on Windows with local `file:` workspaces and both local sources in 0.2.33. Remote and web Extension Hosts are not supported. Linux and macOS desktop use is not explicitly blocked, but manual acceptance is not claimed.
 
 The extension does not import sessions, restore Codex UI state, export cloud-only tasks without local files or export ordinary ChatGPT web conversations. Raw snapshots remain private source material and require review before sharing.
 

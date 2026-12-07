@@ -1,6 +1,6 @@
 # Security Policy
 
-This policy covers the export core, CLI, Windows launcher, experimental VS Code extension, and generated export files. Codex Project Chat Exporter processes private active and archived local Codex sessions and is not a data-loss-prevention product.
+This policy covers the export core, CLI, Windows launcher, experimental VS Code extension, and generated export files. Codex & Claude Code Chat Exporter processes private local conversations from Codex and Claude Code and is not a data-loss-prevention product.
 
 ## Security boundary
 

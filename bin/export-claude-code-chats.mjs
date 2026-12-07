@@ -1,5 +1,6 @@
 #!/usr/bin/env node
 // Pilot CLI: export local Claude Code sessions into a project-aware archive.
+import { PRODUCT_NAME } from "../lib/product-name.mjs";
 import path from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 
@@ -70,7 +71,8 @@ function usageError(message) {
 }
 
 function printHelp() {
-  console.log(`Export local Claude Code sessions (pilot)
+  console.log(`${PRODUCT_NAME}
+Export local Claude Code sessions (pilot)
 
 Usage:
   node bin/export-claude-code-chats.mjs --list [--claude-home <dir>]

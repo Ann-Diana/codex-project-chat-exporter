@@ -72,7 +72,7 @@ function createExtensionAdapter(vscode, injected = {}) {
   const successfulExports = new WeakMap();
 
   async function activate(context) {
-    outputChannel = vscode.window.createOutputChannel("Codex Project Chat Exporter");
+    outputChannel = vscode.window.createOutputChannel(require("../package.json").displayName);
     const registrations = [
       vscode.commands.registerCommand(COMMANDS.exportMenu, () => runRegisteredCommand(COMMANDS.exportMenu, () => exportFromQuickPick(context))),
       vscode.commands.registerCommand(COMMANDS.exportCurrentWorkspace, () => runRegisteredCommand(COMMANDS.exportCurrentWorkspace, () => exportInteractiveScope(context, "project"))),
@@ -806,7 +806,7 @@ function createExtensionAdapter(vscode, injected = {}) {
       return null;
     }
     if (deps.path.isAbsolute(folder)) return folder;
-    const example = process.platform === "win32" ? "C:\\Codex-Exports" : "/Users/you/Codex-Exports";
+    const example = process.platform === "win32" ? "C:\\Chat-Exports" : "/Users/you/Chat-Exports";
     vscode.window.showWarningMessage(`The value "${folder}" is not an absolute local path. Use an absolute path such as "${example}" in the setting "${settingName}".`);
     return null;
   }
@@ -964,27 +964,27 @@ async function defaultLoadExporter(context, source = "codex") {
   const packagedPath = path.join(vendorRoot, entry);
   const integrityPath = path.join(vendorRoot, "integrity.json");
   const [vendorStat, packagedStat, integrityStat] = await Promise.all([fs.promises.lstat(vendorRoot), fs.promises.lstat(packagedPath), fs.promises.lstat(integrityPath)]).catch((error) => {
-    throw Object.assign(new Error(`The packaged Codex exporter core is missing or inaccessible: ${error?.message || error}`), { code: "PACKAGED_EXPORTER_MISSING" });
+    throw Object.assign(new Error(`The packaged exporter core is missing or inaccessible: ${error?.message || error}`), { code: "PACKAGED_EXPORTER_MISSING" });
   });
   if (!vendorStat.isDirectory() || vendorStat.isSymbolicLink() || !packagedStat.isFile() || packagedStat.isSymbolicLink() || !integrityStat.isFile() || integrityStat.isSymbolicLink()) {
-    throw Object.assign(new Error("The packaged Codex exporter core or integrity record is not a regular package file"), { code: "PACKAGED_EXPORTER_INTEGRITY_FAILED" });
+    throw Object.assign(new Error("The packaged exporter core or integrity record is not a regular package file"), { code: "PACKAGED_EXPORTER_INTEGRITY_FAILED" });
   }
   const [canonicalVendorRoot, canonicalModule, canonicalIntegrity] = await Promise.all([fs.promises.realpath(vendorRoot), fs.promises.realpath(packagedPath), fs.promises.realpath(integrityPath)]);
   if (openPathKey(canonicalVendorRoot) !== openPathKey(vendorRoot) || !isOpenPathInside(canonicalVendorRoot, extensionRoot) || !isOpenPathInside(canonicalModule, canonicalVendorRoot) || !isOpenPathInside(canonicalIntegrity, canonicalVendorRoot)) {
-    throw Object.assign(new Error("The packaged Codex exporter core resolves outside the installed extension"), { code: "PACKAGED_EXPORTER_INTEGRITY_FAILED" });
+    throw Object.assign(new Error("The packaged exporter core resolves outside the installed extension"), { code: "PACKAGED_EXPORTER_INTEGRITY_FAILED" });
   }
   let integrity;
   try {
     integrity = JSON.parse(await fs.promises.readFile(canonicalIntegrity, "utf8"));
   } catch (error) {
-    throw Object.assign(new Error(`The packaged Codex exporter integrity record cannot be read: ${error?.message || error}`), { code: "PACKAGED_EXPORTER_INTEGRITY_FAILED" });
+    throw Object.assign(new Error(`The packaged exporter integrity record cannot be read: ${error?.message || error}`), { code: "PACKAGED_EXPORTER_INTEGRITY_FAILED" });
   }
   if (integrity?.format !== 1 || !integrity.files || typeof integrity.files !== "object" || Array.isArray(integrity.files)) {
-    throw Object.assign(new Error("The packaged Codex exporter integrity record is invalid"), { code: "PACKAGED_EXPORTER_INTEGRITY_FAILED" });
+    throw Object.assign(new Error("The packaged exporter integrity record is invalid"), { code: "PACKAGED_EXPORTER_INTEGRITY_FAILED" });
   }
   const expectedFiles = Object.keys(integrity.files).sort(compareOpenPaths);
   if (!expectedFiles.length || !expectedFiles.includes(entry) || expectedFiles.some((relative) => !isSafeIntegrityRelativePath(relative) || !isLowerHexSha256(integrity.files[relative]))) {
-    throw Object.assign(new Error("The packaged Codex exporter integrity file list is invalid"), { code: "PACKAGED_EXPORTER_INTEGRITY_FAILED" });
+    throw Object.assign(new Error("The packaged exporter integrity file list is invalid"), { code: "PACKAGED_EXPORTER_INTEGRITY_FAILED" });
   }
   const actualFiles = [];
   async function visit(directory) {

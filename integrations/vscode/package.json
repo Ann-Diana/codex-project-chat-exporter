@@ -1,8 +1,8 @@
 {
   "name": "codex-project-chat-exporter-vscode",
-  "displayName": "Codex Project Chat Exporter",
+  "displayName": "Codex & Claude Code Chat Exporter",
   "description": "Export OpenAI Codex and Claude Code chat history locally to Markdown, HTML, Word (DOCX) and searchable PDF. Current project, previous projects or all sessions.",
-  "version": "0.2.33",
+  "version": "0.2.34",
   "publisher": "ann-diana",
   "license": "MIT",
   "pricing": "Free",
@@ -25,6 +25,8 @@
   "keywords": [
     "Codex",
     "Codex export",
+    "Claude Code",
+    "Claude Code export",
     "OpenAI Codex",
     "Codex CLI",
     "Codex Desktop",
@@ -70,23 +72,23 @@
     "commands": [
       {
         "command": "codexArchive.export",
-        "title": "Codex Export: Export…"
+        "title": "Chat Exporter: Export…"
       },
       {
         "command": "codexArchive.openLatestArchive",
-        "title": "Codex Export: Open Latest Export"
+        "title": "Chat Exporter: Open Latest Export"
       },
       {
         "command": "codexArchive.openExportFolder",
-        "title": "Codex Export: Open Export Folder"
+        "title": "Chat Exporter: Open Export Folder"
       },
       {
         "command": "codexArchive.openSettings",
-        "title": "Codex Export: Extension Settings"
+        "title": "Chat Exporter: Extension Settings"
       }
     ],
     "configuration": {
-      "title": "Codex Project Chat Exporter",
+      "title": "Codex & Claude Code Chat Exporter",
       "properties": {
         "codexProjectChatExporter.outputDirectory": {
           "type": "string",
@@ -132,7 +134,7 @@
       "activitybar": [
         {
           "id": "codexArchive",
-          "title": "Codex Exporter",
+          "title": "Chat Exporter",
           "icon": "images/exporter.svg"
         }
       ]
@@ -141,7 +143,7 @@
       "codexArchive": [
         {
           "id": "codexArchive.actions",
-          "name": "Codex Exporter",
+          "name": "Chat Exporter",
           "icon": "images/exporter.svg"
         }
       ]

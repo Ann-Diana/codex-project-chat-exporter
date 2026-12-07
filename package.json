@@ -2,7 +2,7 @@
   "name": "codex-project-chat-exporter",
   "version": "0.4.0",
   "private": true,
-  "description": "IDE-agnostic, project-aware local bulk export for active and archived Codex sessions.",
+  "description": "IDE-agnostic, project-aware local bulk export for Codex and Claude Code conversations.",
   "type": "module",
   "scripts": {
     "test": "node ./tests/exporter-helpers.test.mjs && node ./tests/cli-process.test.mjs && node ./tests/documentation-contract.test.mjs && node ./tests/export-abort.test.mjs && node ./tests/event-classification.test.mjs && node ./tests/model-history.test.mjs && node ./tests/exporter-integration.test.mjs && node ./tests/recorded-projects.test.mjs && node ./tests/persisted-history-gaps.test.mjs && node ./tests/paginated-history.test.mjs && node ./tests/coverage-contract.test.mjs && node ./tests/audit-remediation.test.mjs && node ./tests/reading-projection-boundary.test.mjs && node ./tests/jsonl-token-adapter.test.mjs && node ./tests/session-record-reader.test.mjs && node ./tests/asset-store.test.mjs && node ./tests/document-model.test.mjs && node ./tests/docx-renderer.test.mjs && node ./tests/docx-export-integration.test.mjs && node ./tests/pdf-renderer.test.mjs && node ./tests/pdf-export-integration.test.mjs && node ./tests/readable-text-semantics.test.mjs && node ./tests/reading-asset-semantics.test.mjs && node ./tests/markdown-image-probe.test.mjs && node ./tests/claude-code-export.test.mjs && node ./tests/reading-output-golden.test.mjs && node ./integrations/vscode/tests/extension-adapter.test.mjs && node ./integrations/vscode/tests/packaged-vsix.test.mjs",

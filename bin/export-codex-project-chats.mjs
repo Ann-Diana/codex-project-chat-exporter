@@ -1,4 +1,5 @@
 #!/usr/bin/env node
+import { PRODUCT_NAME } from "../lib/product-name.mjs";
 import fs from "node:fs";
 import fsp from "node:fs/promises";
 import { createHash } from "node:crypto";
@@ -182,7 +183,7 @@ function formatCliError(error, json, exitCode) {
 }
 
 function cliSuccessObject(args, result) {
-  if (args.help) return { schema_version: 1, kind: "help", message: `Codex Project Chat Exporter ${VERSION}`, exit_code: 0 };
+  if (args.help) return { schema_version: 1, kind: "help", message: `${PRODUCT_NAME} ${VERSION}`, exit_code: 0 };
   if (args.version) return { schema_version: 1, kind: "version", message: VERSION, exit_code: 0, version: VERSION };
   if (args.list) return { schema_version: 1, kind: "project-list", message: `Detected ${result.sessionCount} session(s) in ${result.projectInventory.length} recorded project path identity group(s).`, exit_code: 0, session_count: result.sessionCount, projects: result.projectInventory };
   if (args["list-sessions"]) return { schema_version: 1, kind: "session-list", message: `Detected ${result.sessionInventory.length} session(s).`, exit_code: 0, sessions: result.sessionInventory };
@@ -3596,7 +3597,7 @@ async function writeSessionDocuments(meta, paths, profiler = null, profileSessio
 
   const processRecords = async (out) => {
     if (out) {
-      writeLine(out, `# ${markdownMetadata(meta.displayTitle || meta.title || "Codex Project Chat Export")}`);
+      writeLine(out, `# ${markdownMetadata(meta.displayTitle || meta.title || PRODUCT_NAME)}`);
       writeLine(out, "");
       writeLine(out, `- Project: ${markdownMetadata(meta.cwd || "")}`);
       writeLine(out, `- Storage: ${markdownMetadata(meta.storage || "active")}`);
@@ -3854,7 +3855,7 @@ async function writeIndexFiles(dir, rows, profiler = null, context, sourceProtec
   diagnosticReporter("index_start", { rows: indexRows.length, html: Boolean(exportFormats.html), markdown: Boolean(exportFormats.markdown) });
   let indexBytes = 0;
   if (exportFormats.markdown) {
-    const md = ["# Codex Project Chat Export Index", "", `Generated: ${generatedAt}`, ""];
+    const md = [`# ${PRODUCT_NAME}`, "", "Source: Codex", "", `Generated: ${generatedAt}`, ""];
     if (includeDocxColumn) {
       md.push(includeRawColumn ? "| Project | Title | Storage | Started | Markdown | DOCX | Raw |" : "| Project | Title | Storage | Started | Markdown | DOCX |", includeRawColumn ? "| --- | --- | --- | --- | --- | --- | --- |" : "| --- | --- | --- | --- | --- | --- |");
       for (const row of indexRows) md.push(includeRawColumn ? `| ${mdCell(row.project_name || row.project)} | ${mdCell(row.title || row.session_id)} | ${mdCell(row.storage)} | ${formatDerivedTimestamp(row.started_at)} | ${mdLink(row.markdown_file)} | ${mdLink(row.docx_file)} | ${row.raw_export_file ? mdLink(row.raw_export_file) : ""} |` : `| ${mdCell(row.project_name || row.project)} | ${mdCell(row.title || row.session_id)} | ${mdCell(row.storage)} | ${formatDerivedTimestamp(row.started_at)} | ${mdLink(row.markdown_file)} | ${mdLink(row.docx_file)} |`);
@@ -4246,7 +4247,7 @@ async function writeSummary(dir, rows, context, sourceProtection, generation, as
   const projects = [...logicalProjects.values()].map((project) => [project.displayPath, project.sessionCount]);
   const activeCount = rows.filter((row) => row.storage === "active").length;
   const archivedCount = rows.filter((row) => row.storage === "archived").length;
-  const lines = ["Codex Project Chat Export", "=========================", "", `Generated: ${generation?.generatedAt || new Date().toISOString()}`, `Codex home: ${codexHome}`, `Sessions dir: ${sessionsDir}`, `Archived sessions dir: ${includeArchived ? archivedSessionsDir : "disabled"}`, `Export profile: ${exportProfile}`, `Path style: ${pathStyle}`, `Sessions exported: ${rows.length}`, `Active sessions: ${activeCount}`, `Archived sessions: ${archivedCount}`, `Attachment occurrences: ${assetSummary.assetOccurrences}`, `Unique assets: ${assetSummary.uniqueAssets}`, `Unique asset bytes: ${assetSummary.uniqueAssetBytes}`, `Deduplicated asset bytes saved: ${assetSummary.deduplicatedBytesSaved}`, "", "Projects:", ...projects.map(([project, count]) => `- ${project}: ${count}`), "", "Notes:"];
+  const lines = [PRODUCT_NAME, "=".repeat(PRODUCT_NAME.length), "", "Source: Codex", `Generated: ${generation?.generatedAt || new Date().toISOString()}`, `Codex home: ${codexHome}`, `Sessions dir: ${sessionsDir}`, `Archived sessions dir: ${includeArchived ? archivedSessionsDir : "disabled"}`, `Export profile: ${exportProfile}`, `Path style: ${pathStyle}`, `Sessions exported: ${rows.length}`, `Active sessions: ${activeCount}`, `Archived sessions: ${archivedCount}`, `Attachment occurrences: ${assetSummary.assetOccurrences}`, `Unique assets: ${assetSummary.uniqueAssets}`, `Unique asset bytes: ${assetSummary.uniqueAssetBytes}`, `Deduplicated asset bytes saved: ${assetSummary.deduplicatedBytesSaved}`, "", "Projects:", ...projects.map(([project, count]) => `- ${project}: ${count}`), "", "Notes:"];
   if (exportFormats.markdown) lines.push(`- ${markdownDirName}/ contains classified, derived reading views.`);
   else if (!exportFormats.docx && !exportFormats.pdf) lines.push("- This profile intentionally does not create human-readable session transcripts; attachment provenance still follows the shared streamed reading selection.");
   if (exportFormats.docx) lines.push("- docx/ contains one deterministic, classified DOCX reading view per exported session.");
@@ -4365,7 +4366,7 @@ async function verifyExport(dir, rows, profiler = null, context, options = {}) {
 }
 
 function printHelp() {
-  console.log(`Codex Project Chat Exporter ${VERSION}
+  console.log(`${PRODUCT_NAME} ${VERSION}
 
 Usage:
   node ./bin/export-codex-project-chats.mjs --list

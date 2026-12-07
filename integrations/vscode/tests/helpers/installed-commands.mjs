@@ -1,6 +1,8 @@
 import assert from "node:assert/strict";
 import fs from "node:fs/promises";
 import path from "node:path";
+import JSZip from "jszip";
+import xmlJs from "xml-js";
 import { createRequire } from "node:module";
 import { createContext, createFakeVscode, folder } from "./vscode-host.mjs";
 
@@ -52,6 +54,7 @@ export async function checkInstalledCommands(installedRoot, temp, codexHome) {
   const context = createContext(installedRoot);
   await createExtensionAdapter(fake.vscode).activate(context);
   const outputs = new Set();
+  const checkedSources = new Set();
   async function run() {
     const result = await fake.registered.get(COMMANDS.exportMenu)();
     assert.equal(path.dirname(result.outputDirectory), base);
@@ -61,7 +64,14 @@ export async function checkInstalledCommands(installedRoot, temp, codexHome) {
     assert.equal(fake.opened.at(-1), result.htmlIndexPath);
     await fake.registered.get(COMMANDS.openExportFolder)();
     assert.equal(fake.opened.at(-1), result.outputDirectory);
-    return { result, manifest: JSON.parse(await fs.readFile(result.manifestPath, "utf8")) };
+    assert.ok(path.basename(result.outputDirectory).startsWith("Chat-Export_"));
+    const manifest = JSON.parse(await fs.readFile(result.manifestPath, "utf8"));
+    if (!checkedSources.has(source)) {
+      const [row] = manifest.sessions;
+      await checkArchiveBranding(result.outputDirectory, row, source === "codex" ? "Codex" : "Claude Code");
+      checkedSources.add(source);
+    }
+    return { result, manifest };
   }
   for (const index of [0, 1, 2, 4]) {
     wanted = paths[index];
@@ -90,4 +100,30 @@ export async function checkInstalledCommands(installedRoot, temp, codexHome) {
   assert.ok((await run()).manifest.sessions.length > 0);
   assert.equal(await fs.readFile(path.join(base, "manifest.json"), "utf8"), "foreign manifest");
   for (const { file, data } of files) assert.equal(await fs.readFile(file, "utf8"), data);
+}
+
+async function checkArchiveBranding(directory, row, source) {
+  const product = "Codex & Claude Code Chat Exporter";
+  const escaped = "Codex &amp; Claude Code Chat Exporter";
+  const html = await fs.readFile(path.join(directory, "index.html"), "utf8");
+  assert.ok(html.includes(`<h1>${escaped}</h1>`));
+  assert.ok(html.includes(`<title>${escaped} · ${source} archive</title>`));
+  assert.ok(html.includes(`<footer class="page-footer">${escaped} · Local conversation archive</footer>`));
+  for (const [file, heading] of [["index.md", "# " + product], ["README.txt", product]]) {
+    const lines = (await fs.readFile(path.join(directory, file), "utf8")).split("\n");
+    assert.equal(lines[0], heading);
+    assert.ok(lines.includes("Source: " + source));
+  }
+  const docx = await JSZip.loadAsync(await fs.readFile(path.join(directory, row.docx_file)));
+  const coreXml = await docx.file("docProps/core.xml").async("string");
+  const props = xmlJs.xml2js(coreXml, { compact: true })["cp:coreProperties"];
+  assert.equal(props["dc:creator"]._text, product);
+  assert.equal(props["cp:lastModifiedBy"]._text, product);
+  assert.ok(props["dc:subject"]._text.startsWith(source + " session "));
+
+  const pdf = (await fs.readFile(path.join(directory, row.pdf_file))).toString("latin1");
+  for (const field of ["Author", "Creator", "Producer"]) {
+    const reference = pdf.split("/" + field + " ")[1]?.split(" 0 R")[0];
+    assert.ok(reference && pdf.includes(`\n${reference} 0 obj\n(${product})\nendobj`), field);
+  }
 }

@@ -7,7 +7,7 @@ Use this checklist for the uniquely named final candidate prepared during the la
 1. Close any earlier test export folder and note the currently installed extension version.
 2. In Visual Studio Code Desktop, run **Extensions: Install from VSIX...** and select the new candidate. Alternatively run `code --install-extension "<absolute-vsix-path>" --force`.
 3. Reload Visual Studio Code when prompted.
-4. Confirm that **Codex Project Chat Exporter** is installed and still marked experimental in its documentation.
+4. Confirm that **Codex & Claude Code Chat Exporter** is installed and still marked experimental in its documentation.
 
 ## Create a controlled synthetic export
 
@@ -15,7 +15,7 @@ Use this checklist for the uniquely named final candidate prepared during the la
 2. Open a local `file:` workspace matching one synthetic session.
 3. Select the same local base folder for two format runs. Verify that each result occupies a distinct new subfolder and that pre-existing files in the base keep their original bytes.
 4. Use the desired `short` or `readable` path style and leave `includeTools` disabled unless tool content is intentionally under review. The export command asks for the profile on every run.
-5. Run **Codex Export: Export…**, choose **Codex**, then **Current Workspace**, choose **Complete export**, and then test **Add DOCX**, **Add PDF** and **Add DOCX and PDF** in three separate exports. In the combined-format run, confirm that both per-session documents are produced by that one export.
+5. Run **Chat Exporter: Export…**, choose **Codex**, then **Current Workspace**, choose **Complete export**, and then test **Add DOCX**, **Add PDF** and **Add DOCX and PDF** in three separate exports. In the combined-format run, confirm that both per-session documents are produced by that one export.
 6. Confirm that the success message uses the correct singular or plural session/project wording and that **Open HTML Index** and **Open Export Folder** open the newly created output.
 7. Confirm that progress advances through phases and shows at least one `Processing session X of Y` message.
 8. Confirm that the output channel records complete output-folder, HTML-index, and manifest paths.
@@ -32,7 +32,7 @@ Expected files by profile:
 - **Readable**: Markdown transcripts and both indexes plus `manifest.json` and `README.txt`, without new Raw snapshots.
 - **Source snapshots**: `raw/` checked at export time, a reduced `index.html`, `manifest.json`, and `README.txt`, without Markdown transcripts or `index.md`.
 
-1. Run **Codex Export: Export…** and cancel the scope Quick Pick. Confirm that no output folder is requested or changed.
+1. Run **Chat Exporter: Export…** and cancel the scope Quick Pick. Confirm that no output folder is requested or changed.
 2. Run it again, choose a scope, then cancel the profile Quick Pick. Confirm the same no-side-effect behavior.
 3. Export a small known scope with **Readable**. Confirm that Markdown and both indexes exist, no new `raw/` is created, and the HTML index has no Raw column even if an old `raw/` folder exists.
 4. Export to a new empty folder with **Source snapshots**. Confirm that Raw files checked at export time, `manifest.json`, `README.txt`, and `index.html` exist, while no Markdown transcript directory or `index.md` exists and the HTML index has no Markdown column or transcript links.

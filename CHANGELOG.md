@@ -6,6 +6,10 @@ The latest published release is `v0.4.0`, dated 2026-09-23.
 
 ## Unreleased
 
+### VS Code extension candidate 0.2.34
+
+- Rename the product to **Codex & Claude Code Chat Exporter** and the VS Code sidebar to **Chat Exporter**. Update archive headings and document properties for both sources. Existing extension, command and configuration IDs stay compatible.
+
 ### VS Code extension candidate 0.2.33
 
 - Choose Codex or Claude Code before selecting the workspace, a recorded project or all local sessions. Claude Code uses the Complete or Readable profile with optional DOCX and PDF, and supports a user-configured local home.
