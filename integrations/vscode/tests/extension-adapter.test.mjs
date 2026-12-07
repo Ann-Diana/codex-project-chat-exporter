@@ -817,7 +817,8 @@ const extensionPackage = JSON.parse(await fsp.readFile(path.resolve(path.dirname
   assert.equal(exportCalled, false, "the shared core must not run with a relative VS Code output folder");
   assert.match(fake.messages.at(-1).message, /relative[\\/]archives/);
   assert.match(fake.messages.at(-1).message, /codexProjectChatExporter\.outputDirectory/);
-  assert.match(fake.messages.at(-1).message, /Codex-Exports/);
+  const example = process.platform === "win32" ? "C:\\Chat-Exports" : "/Users/you/Chat-Exports";
+  assert.ok(fake.messages.at(-1).message.includes(example));
 }
 
 {
