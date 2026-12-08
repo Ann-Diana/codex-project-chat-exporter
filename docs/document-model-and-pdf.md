@@ -8,7 +8,7 @@ Exporter 0.3.0 can add one PDF reading view per exported session. PDF is opt-in,
 node .\bin\export-codex-project-chats.mjs --all --profile readable --format pdf --out C:\cx\codex-export
 ```
 
-The shared JavaScript API uses `documentFormats: ["pdf"]`. In VS Code, run **Codex Export: Export…**, choose scope and profile, then choose **Add PDF**. Omitting the format selection preserves the existing profile exactly.
+The shared JavaScript API uses `documentFormats: ["pdf"]`. In VS Code, run **Chat Exporter: Export…**, choose scope and profile, then choose **Add PDF**. Omitting the format selection preserves the existing profile exactly.
 
 ## Rendering contract
 

@@ -1,5 +1,30 @@
 # Changelog
 
+## 0.2.38
+
+- Verify the local target of Claude Code home and its parent links before listing or exporting sessions. Stop project selection with an explanation if the complete display would exceed its limits.
+
+## 0.2.37
+
+- Show the chat title for a single Claude Code session and the folder name and session count for a group. The full project path remains searchable and available from the info icon.
+
+## 0.2.36
+
+- Show the folder name first in Claude Code project history. Hover over the info icon to read the full path, or search for any part of it.
+
+## 0.2.35
+
+- Preserve embedded WebP attachments in the asset folder and preview them in HTML and Markdown. Word and PDF list the exported asset filename. Clarify when Claude Code tool previews require **Include Tools**.
+
+## 0.2.34 – Unreleased
+
+- Rename the product to **Codex & Claude Code Chat Exporter** and the VS Code sidebar to **Chat Exporter**. Update archive headings and document properties for both sources. Existing extension, command and configuration IDs stay compatible.
+
+## 0.2.33 – Unreleased
+
+- Choose Codex or Claude Code before selecting the workspace, a recorded project or all local sessions. Claude Code uses the Complete or Readable profile with optional DOCX and PDF, and supports a user-configured local home.
+- Align the Claude HTML index with the Codex index and confine PDF links to their visible text. Refine heading size and reading-notice spacing.
+
 ## 0.2.32 – Unreleased
 
 - Update the bundled stream-json dependency from 3.5.0 to 3.7.0 to address three security advisories.

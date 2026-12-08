@@ -24,8 +24,8 @@ if errorlevel 1 (
 
 :menu
 cls
-echo Codex Project Chat Exporter
-echo ===========================
+echo Codex ^& Claude Code Chat Exporter
+echo =================================
 echo.
 echo No administrator rights are required.
 echo Active and archived Codex sessions are scanned by default.

@@ -46,6 +46,38 @@ function embeddedDescriptors(value, output = []) {
   return output;
 }
 
+test("unprefixed WebP is recognized across chunk boundaries without promoting other RIFF records or message text", async () => {
+  const temp = await fs.realpath(await fs.mkdtemp(path.join(os.tmpdir(), "webp-signature-")));
+  try {
+    const file = path.join(temp, "session.jsonl");
+    // Three 3 × 2 pixel images: lossy VP8, lossless VP8L and extended VP8X.
+    const images = [
+      "UklGRjgAAABXRUJQVlA4ICwAAADQAQCdASoDAAIAAUAmJaACdLoB+AADsAD+9Ykf/nEsdTu7s//izkYjsvAAAA==",
+      "UklGRh4AAABXRUJQVlA4TBEAAAAvAkAAAAfQpWL0sv+BiOh/AAA=",
+      "UklGRloAAABXRUJQVlA4WAoAAAAQAAAAAgAAAQAAQUxQSAcAAAAAbGxsbGxsAFZQOCAsAAAA0AEAnQEqAwACAAFAJiWgAnS6AfgAA7AA/vWJH/5xLHU7u7P/4s5GI7LwAAA=",
+    ];
+    const wave = Buffer.from(images[0], "base64");
+    wave.write("WAVE", 8);
+    const invalidChunk = Buffer.from(images[2], "base64");
+    invalidChunk[12] |= 0x80;
+    const values = [...images.map(s => " \t" + s.slice(0, 15) + "\n" + s.slice(15)), wave.toString("base64"), invalidChunk.toString("base64")];
+    await fs.writeFile(file, JSON.stringify({ payload: { images: values, text: images[0] } }) + "\n");
+    for (const implementation of implementations) {
+      const { records } = await collect(file, implementation, { inputChunkBytes: 3 });
+      const { images: projected, text } = records[0].item.payload;
+      for (const [i, encoded] of images.entries()) {
+        assert.ok(isAttachmentDescriptor(projected[i]));
+        assert.equal(projected[i].mediaType, "image/webp");
+        assert.equal(projected[i].sha256, createHash("sha256").update(Buffer.from(encoded, "base64")).digest("hex"));
+      }
+      assert.deepEqual(projected.slice(3), values.slice(3));
+      assert.equal(text, images[0]);
+    }
+  } finally {
+    await fs.rm(temp, { recursive: true, force: true });
+  }
+});
+
 test("legacy reference and streaming bridge produce identical committed record projections", async () => {
   const temp = await fs.realpath(await fs.mkdtemp(path.join(os.tmpdir(), "codex-reader-diff-")));
   try {

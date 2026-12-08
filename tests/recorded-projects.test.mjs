@@ -482,7 +482,7 @@ test("canonical grouping preserves equivalent local namespace and UNC spellings"
 test("VS Code claims a distinct local-time subfolder on every run, including concurrent collisions", async t => {
   const { temp, codexHome } = await fixture();
   const base = path.join(temp, "Downloads");
-  const stem = "Codex-Export_2026-11-29_15-30-00";
+  const stem = "Chat-Export_2026-11-29_15-30-00";
   t.mock.timers.enable({ apis: ["Date"], now: new Date(2026, 10, 29, 15, 30, 0).getTime() });
   try {
     await fs.mkdir(base);

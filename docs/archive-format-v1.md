@@ -1,4 +1,4 @@
-# Codex Project Chat Exporter archive format version 1
+# Codex & Claude Code Chat Exporter archive format version 1
 
 This document specifies archive format version 1 independently of the exporter or extension product version. It describes preservation and reading-view semantics; it does not define a working Codex import format.
 

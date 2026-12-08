@@ -1,10 +1,10 @@
-# Codex Project Chat Exporter for Visual Studio Code
+# Codex & Claude Code Chat Exporter for Visual Studio Code
 
-Export your local OpenAI Codex conversations to Markdown, HTML, editable Word documents and searchable PDFs.
+Export your local OpenAI Codex and Claude Code conversations to Markdown, HTML, editable Word documents and searchable PDFs.
 
 Choose your current workspace, a previous project or all local sessions. Keep the results for project documentation, review or handoff.
 
-**Free and open source. No telemetry or cloud conversion. No separate Node.js installation required.** Original Codex data remains unchanged.
+**Free and open source. No telemetry or cloud conversion. No separate Node.js installation required.** Original session data remains unchanged.
 
 [![VS Code](https://img.shields.io/badge/VS%20Code-1.101%2B-007ACC?style=flat-square)](#requirements)
 [![Manual test](https://img.shields.io/badge/manual%20test-Windows-0078D4?style=flat-square)](#tested-scope-and-limits)
@@ -12,18 +12,18 @@ Choose your current workspace, a previous project or all local sessions. Keep th
 [![Tests](https://img.shields.io/github/actions/workflow/status/Ann-Diana/codex-project-chat-exporter/test.yml?branch=main&style=flat-square&label=tests)](https://github.com/Ann-Diana/codex-project-chat-exporter/actions/workflows/test.yml)
 
 <p>
-  <img src="images/codex-project-chat-exporter-hero.png" alt="Illustration of Codex chat windows being exported" width="820">
+  <img src="images/codex-project-chat-exporter-hero.png" alt="Chat export illustration with Word, PDF, Markdown, HTML, JSONL and assets" width="820">
 </p>
 
-> **Open Codex Exporter → Export… → choose a scope and profile → Add DOCX and PDF → choose a base folder.**
+> **Open Chat Exporter → Export… → choose Codex or Claude Code, scope and profile → Add DOCX and PDF → choose a base folder.**
 
-DOCX and PDF are generated directly on your computer, without Word or LibreOffice. Local Codex session files are required; ordinary ChatGPT web conversations and cloud-only tasks are outside the supported scope.
+DOCX and PDF are generated directly on your computer, without Word or LibreOffice. Local Codex or Claude Code session files are required; ordinary ChatGPT web conversations and cloud-only tasks are outside the supported scope.
 
 ## Requirements
 
 - Visual Studio Code Desktop 1.101 or newer
 - a trusted local VS Code window
-- local Codex session data
+- local Codex or Claude Code session data
 
 The packaged VSIX includes the exporter runtime. No separate Node.js installation or office suite is required.
 
@@ -46,12 +46,12 @@ code --install-extension "C:\path\to\codex-project-chat-exporter-vscode-<version
 
 ## Export
 
-Open **Codex Exporter** in the Activity Bar and select **Export…**, or run **Codex Export: Export…**. Choose:
+Open **Chat Exporter** in the Activity Bar and select **Export…**, or run **Chat Exporter: Export…**. Choose:
 
-1. **Scope** – Current Workspace, Project from Codex history… or All Sessions.
-2. **Profile** – Complete export, Readable export or Source snapshots.
+1. **Source and scope** – choose Codex or Claude Code, then Current Workspace, a project from its history or All Sessions.
+2. **Profile** – Complete export, Readable export or, for Codex, Source snapshots.
 3. **Document formats** – standard formats only, DOCX, PDF or both.
-4. **Base folder** – each export creates a new subfolder, for example `Codex-Export_2026-11-29_15-30-00`. If the name already exists, the exporter adds a unique suffix and starts the export without overwriting existing files.
+4. **Base folder** – each export creates a new subfolder, for example `Chat-Export_2026-11-29_15-30-00`. If the name already exists, the exporter adds a unique suffix and starts the export without overwriting existing files.
 
 When a different recorded project path is selected, the extension asks for confirmation before continuing. Cancelling a picker creates no export and does not replace the last successful export state. The dated subfolder is created after source selection and path checks. Both open commands use the latest completed subfolder.
 
@@ -62,16 +62,16 @@ If the base path is occupied by a file or a file conflict occurs inside a runnin
 ### Scopes
 
 - **Current Workspace** matches the open local folder against stored `cwd` metadata by exact path identity. It does not inspect arbitrary workspace files or fall back to fuzzy matching.
-- **Project from Codex history…** selects an exact recorded path even when the former folder no longer exists.
-- **All Sessions** includes all detected active and archived local sessions.
+- **Project from Codex history…** or **Project from Claude Code history…** selects an exact recorded path from the chosen source even when the former folder no longer exists. Claude Code history shows the chat title for a single session when available, or the folder name and count for several. Search any part of the path or hover over the info icon to read it.
+- **All Sessions** includes the selected source’s local sessions, including active and archived sessions for Codex. Claude Code project selection uses the first working directory found within the routing limit; All Sessions also includes unrouted transcripts.
 
 ### Profiles and formats
 
 - **Complete export** includes readable views, manifests, assets and verified Raw JSONL snapshots.
 - **Readable export** includes readable views, manifests and assets without new Raw snapshots.
-- **Source snapshots** preserves verified Raw JSONL with a reduced HTML index and no Markdown transcripts.
+- **Source snapshots** (Codex only) preserves verified Raw JSONL with a reduced HTML index and no Markdown transcripts.
 
-DOCX, PDF or both can be added to any profile. Both document formats are rendered directly from the shared document model; PDF is not converted from DOCX. Selected PNG and JPEG images appear inline and are also preserved in the deduplicated asset folder.
+DOCX, PDF or both can be added to any profile. Both document formats are rendered directly from the shared document model; PDF is not converted from DOCX. PNG and JPEG appear inline. WebP is preserved in the asset folder, shown in Markdown and HTML, and listed by filename in Word and PDF.
 
 ## Visual flow
 
@@ -95,27 +95,28 @@ DOCX, PDF or both can be added to any profile. Both document formats are rendere
 
 - **Output Directory** (`codexProjectChatExporter.outputDirectory`) – optional absolute local base folder for dated export subfolders. If empty, the extension asks for a folder for every export. Picker selections apply only to the current run.
 - **Codex Home** (`codexProjectChatExporter.codexHome`) – optional absolute local Codex data directory. If empty, the extension uses `CODEX_HOME` or the default `.codex` folder.
-- **Path Style** (`codexProjectChatExporter.pathStyle`) – short Windows-friendly paths or longer readable names.
-- **Include Tools** (`codexProjectChatExporter.includeTools`) – disabled by default; includes potentially sensitive Tool, Browser and `view_image` records plus selected assets in readable outputs. Raw JSONL remains unchanged.
+- **Claude Home** (`codexProjectChatExporter.claudeHome`) – optional absolute local Claude Code data directory. Defaults to `CLAUDE_CONFIG_DIR` or the local `.claude` folder.
+- **Path Style** (Codex only) (`codexProjectChatExporter.pathStyle`) – short Windows-friendly paths or longer readable names.
+- **Include Tools** (`codexProjectChatExporter.includeTools`) – off by default. Enable it for potentially sensitive tool calls, results and assets, including Browser, `view_image` and Claude Code previews stored in tool results. Images embedded in your own messages are included either way. Raw JSONL stays byte-identical.
 - **Diagnostic Output** (`codexProjectChatExporter.diagnosticOutput`) – writes message-free, path-redacted timing information for a troubleshooting run.
 
-Output Directory and Codex Home accept only absolute local paths. Web, remote, UNC and Windows device locations are rejected. A mapped drive can still be network-backed without being reliably identifiable as such.
+Output Directory, Codex Home and Claude Home accept only absolute local paths. Web, remote, UNC and Windows device locations are rejected. A mapped drive can still be network-backed without being reliably identifiable as such.
 
 ## Commands
 
-- **Codex Export: Export…**
-- **Codex Export: Open Latest Export**
-- **Codex Export: Open Export Folder**
-- **Codex Export: Extension Settings**
+- **Chat Exporter: Export…**
+- **Chat Exporter: Open Latest Export**
+- **Chat Exporter: Open Export Folder**
+- **Chat Exporter: Extension Settings**
 
-All four actions are also available in the native **Codex Exporter** sidebar. Its bundled monochrome Activity Bar icon follows the VS Code theme.
+All four actions are also available in the native **Chat Exporter** sidebar. Its bundled monochrome Activity Bar icon follows the VS Code theme.
 
 The open commands use only the last successfully completed export and revalidate the local target before opening it.
 
 ## Privacy and safety
 
 - No telemetry, uploader or application-level remote content fetch is included.
-- The extension reads local Codex session stores and the configured session index, not arbitrary workspace files.
+- The extension reads the selected local session store and, for Codex, its session index, not arbitrary workspace files.
 - Exports can contain private messages, usernames, paths, source code, tool output and attachments. Review every generated file before sharing.
 - The output channel displays local export paths.
 - Raw JSONL is source-faithful and is not automatically safe to share.
@@ -127,7 +128,7 @@ The export progress notification is cancellable. A cancellation before publicati
 
 ## Tested scope and limits
 
-Manual acceptance covers local VS Code Desktop on Windows with local `file:` workspaces and local Codex session data. Remote and web Extension Hosts are not supported. Linux and macOS desktop use is not explicitly blocked, but manual acceptance is not claimed.
+Manual acceptance covers local VS Code Desktop on Windows with local `file:` workspaces and both local sources in 0.2.33. Remote and web Extension Hosts are not supported. Linux and macOS desktop use is not explicitly blocked, but manual acceptance is not claimed.
 
 The extension does not import sessions, restore Codex UI state, export cloud-only tasks without local files or export ordinary ChatGPT web conversations. Raw snapshots remain private source material and require review before sharing.
 

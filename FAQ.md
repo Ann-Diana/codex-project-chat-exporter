@@ -1,8 +1,8 @@
 # FAQ
 
-## Where does Codex store local sessions?
+## Where are local sessions stored?
 
-The default locations currently observed are:
+Claude Code uses `<Claude home>/projects/`. The default Codex locations are:
 
 - active sessions: `~/.codex/sessions`
 - archived sessions: `~/.codex/archived_sessions`
@@ -12,7 +12,7 @@ On Windows, `~` normally means `C:\Users\<you>`. These locations and formats are
 
 ## Does the exporter upload anything or read my workspace files?
 
-The exporter has no uploader, telemetry or application-level remote fetch for export content. It reads the configured local Codex session stores and session index. Selecting a workspace or a historical project does not authorize it to enumerate or copy arbitrary project files.
+The exporter has no uploader, telemetry or application-level remote fetch for export content. It reads the selected local session store and, for Codex, its session index. Selecting a workspace or a historical project does not authorize it to enumerate or copy arbitrary project files.
 
 Embedded image data stored in session records can be decoded. Local-path and remote attachment references are not copied or downloaded. Controlled HTTP and HTTPS hyperlinks can remain clickable in derived documents without being opened during export.
 
@@ -22,7 +22,7 @@ A configured output path can still reside on network-backed storage. The VS Code
 
 - **Complete** (`complete`) creates Markdown transcripts, full indexes, both manifests, deduplicated assets and byte-identical Raw snapshots verified at export time. Unmatched `replacement_history` content can appear under `Additional stored context`.
 - **Readable** (`readable`) creates Markdown transcripts, full indexes, both manifests and deduplicated assets without new Raw snapshots. It suppresses `replacement_history` from every derived reading view without changing source data.
-- **Source snapshots** (`source-snapshots`) creates a reduced responsive HTML index, both manifests, deduplicated assets and verified Raw snapshots without Markdown transcripts or `index.md`. Explicit DOCX or PDF additions use the forensic labelled stored-context policy.
+- **Source snapshots** (Codex only, `source-snapshots`) creates a reduced responsive HTML index, both manifests, deduplicated assets and verified Raw snapshots without Markdown transcripts or `index.md`. Explicit DOCX or PDF additions use the forensic labelled stored-context policy.
 
 Use Readable for ordinary browsing. Use Complete when readable views and source snapshots belong in one generation. Use Source snapshots when source preservation with minimal indexing is the goal.
 
@@ -148,6 +148,6 @@ Install a supported Node.js 22 or 24 runtime or use the Windows wrapper. The wra
 
 ## Does it restore sessions or export cloud-only chats?
 
-No. There is no import or validated Codex roundtrip. The exporter handles only locally stored Codex session files and does not export ordinary ChatGPT web conversations or cloud-only tasks without a local session.
+No. There is no import or validated Codex roundtrip. The exporter reads local Codex and Claude Code sessions. Ordinary ChatGPT web conversations and cloud-only sessions without a local transcript are outside its scope.
 
 See [archive format version 1](docs/archive-format-v1.md) for the exact import boundary.

@@ -61,7 +61,7 @@ async function createFixture() {
 test("direct CLI help and version remain non-interactive with locked stdin", async () => {
   const help = await runCli(["--help"]);
   assert.equal(help.code, 0);
-  assert.match(help.stdout, /Codex Project Chat Exporter 0\.4\.0/);
+  assert.match(help.stdout, /Codex & Claude Code Chat Exporter 0\.4\.0/);
   assert.equal(help.stderr, "");
   const version = await runCli(["--version", "--report-format", "json"]);
   assert.equal(version.code, 0);

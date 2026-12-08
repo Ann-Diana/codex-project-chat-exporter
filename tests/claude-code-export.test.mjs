@@ -24,6 +24,7 @@ import {
   guardStreamErrors,
   inventoryEntryBytes,
   listClaudeCodeProjects,
+  listRoutableClaudeProjects,
   removeCreatedEmptyOutput,
   renderSessionMessages,
   scanSessionForReading,
@@ -203,7 +204,19 @@ test("complete export keeps Raw byte-identical, separates sources and renders al
     assert.equal(assets.assets[0].uses.length, 2, "the same image is deduplicated across sessions");
 
     const html = await fs.readFile(result.htmlIndexPath, "utf8");
-    assert.ok(html.includes("Parser review") && !html.includes("<script"), "the HTML index escapes content and has no script");
+    assert.ok(html.includes("Parser review"));
+    assert.equal(html.split('title="Local Claude Code transcript">local</span>').length - 1, manifest.sessions.length);
+    assert.ok(manifest.sessions.every(row => row.storage === "Claude Code (local)"));
+    assert.ok(html.includes('id="filter" type="search"'));
+    assert.ok(html.includes("<th>Markdown</th><th>DOCX</th><th>PDF</th><th>Raw</th>"));
+    assert.ok(html.includes('<dt>Projects</dt><dd>2</dd>'));
+    assert.ok(html.includes('<dt>Unique assets</dt><dd>1</dd>'));
+    assert.ok(html.includes(`<img src="${assets.assets[0].path}"`));
+    for (const row of manifest.sessions) {
+      for (const rel of [row.markdown_file, row.docx_file, row.pdf_file, row.raw_export_file]) assert.ok(html.includes(`href="${rel}"`));
+    }
+    const mdIndex = await fs.readFile(result.markdownIndexPath, "utf8");
+    assert.ok(mdIndex.includes("| Markdown | DOCX | PDF | Raw |"));
 
     // A second export into the same folder is verified against the first manifest.
     const again = await exportClaudeCodeArchive({ claudeHome: home, outputDirectory: out, scope: "all", documentFormats: ["docx", "pdf"] });
@@ -221,6 +234,10 @@ test("tools, readable profile and project selection", async () => {
     await writeClaudeCodeFixture(home);
     const result = await exportClaudeCodeArchive({ claudeHome: home, outputDirectory: path.join(root, "readable"), scope: "project", project: ALPHA_CWD, exportProfile: "readable", includeTools: true });
     const manifest = JSON.parse(await fs.readFile(result.manifestPath, "utf8"));
+    const html = await fs.readFile(result.htmlIndexPath, "utf8");
+    assert.ok(html.includes("<th>Markdown</th>"));
+    for (const label of ["DOCX", "PDF", "Raw"]) assert.ok(!html.includes(`<th>${label}</th>`));
+    assert.ok(html.includes("Raw JSONL snapshots are not included"));
     assert.equal(manifest.canonical_representation_included, false);
     assert.deepEqual(manifest.sessions.map((row) => row.session_id), [LINEAR_SESSION_ID, REWIND_SESSION_ID], "only the selected project is exported and needs no suffix");
     assert.ok(manifest.sessions.every((row) => row.raw_export_file === "" && row.raw_copy_status === "NOT_INCLUDED"));
@@ -251,9 +268,13 @@ test("titles cannot break the Markdown index or inject markup", async () => {
     const title = String.raw`Pipe \| <b>bold</b> [link](https://example.test)`;
     await writeJsonl(path.join(home, "projects", "-work-alpha", `${LINEAR_SESSION_ID}.jsonl`), [...linearSession(), { type: "custom-title", customTitle: title, sessionId: LINEAR_SESSION_ID }]);
     const result = await exportClaudeCodeArchive({ claudeHome: home, outputDirectory: path.join(root, "out"), scope: "all" });
+    const html = await fs.readFile(result.htmlIndexPath, "utf8");
+    assert.ok(html.includes("&lt;b&gt;bold&lt;/b&gt;"));
+    assert.ok(!html.includes("<b>bold</b>"));
+    assert.equal(html.split("<script>").length - 1, 1, "only the built-in filter script is present");
     const index = await fs.readFile(path.join(root, "out", "index.md"), "utf8");
     const row = index.split("\n").find((line) => line.includes("Pipe"));
-    assert.equal(row.split("|").length, 8, "the title stays inside one table cell");
+    assert.equal(row.split("|").length, 7, "five cells including Markdown and Raw; the title stays inside one cell");
     assert.ok(!/[\\<>[\]]/.test(row.split("|")[2]), "backslashes and markup delimiters are encoded");
     assert.equal(decodeEntities(row.split("|")[2].trim()), title);
     const manifest = JSON.parse(await fs.readFile(result.manifestPath, "utf8"));
@@ -687,7 +708,7 @@ test("timestamps are compared with every supported fractional digit", async () =
 // Records every read of a file below root: fs.createReadStream (transcript
 // streams and hashing), fs/promises open in read mode and readFile. The
 // returned streams keep their bytesRead for later inspection.
-async function withSourceReads(root, action) {
+async function withSourceReads(root, action, { measureWindows = false } = {}) {
   const canonical = normalizeForCompare(root);
   const inside = (file) => typeof file === "string" && normalizeForCompare(path.resolve(file)).startsWith(`${canonical}${path.sep}`);
   const reads = [];
@@ -699,9 +720,20 @@ async function withSourceReads(root, action) {
     if (inside(file)) reads.push({ file: path.resolve(file), stream });
     return stream;
   });
-  const openSpy = mock.method(fs, "open", function (file, flags = "r", ...rest) {
-    if (inside(file) && String(flags).startsWith("r")) reads.push({ file: path.resolve(file) });
-    return originalOpen.call(this, file, flags, ...rest);
+  const openSpy = mock.method(fs, "open", async function (file, flags = "r", ...rest) {
+    const probe = { file: path.resolve(String(file)), bytes: 0 };
+    const tracked = inside(file) && String(flags).startsWith("r");
+    if (tracked) reads.push(probe);
+    const handle = await originalOpen.call(this, file, flags, ...rest);
+    if (measureWindows && tracked) {
+      const read = handle.read.bind(handle);
+      handle.read = async (...args) => {
+        const result = await read(...args);
+        probe.bytes += result.bytesRead;
+        return result;
+      };
+    }
+    return handle;
   });
   const readFileSpy = mock.method(fs, "readFile", function (file, ...rest) {
     if (inside(file)) reads.push({ file: path.resolve(file) });
@@ -1506,6 +1538,58 @@ function paddingLines(totalBytes, tag) {
   return lines.join("");
 }
 
+test("Claude history titles use complete bounded records and never select a project", async () => {
+  const root = await tempRoot("claude-picker-titles-");
+  try {
+    const dir = path.join(root, "projects", "synthetic");
+    await fs.mkdir(dir, { recursive: true });
+    const write = async (n, cwd, records) => {
+      const sessionId = "aaaaaaaa-2222-4222-8222-" + String(n).padStart(12, "0");
+      const file = path.join(dir, sessionId + ".jsonl");
+      await writeJsonl(file, [{ type: "user", cwd, sessionId, message: { content: "Opening prompt" } }, ...records]);
+      return file;
+    };
+    const custom = customTitle => ({ type: "custom-title", customTitle });
+    const ai = aiTitle => ({ type: "ai-title", aiTitle });
+    const padding = { type: "file-history-snapshot", note: "x".repeat(512 * 1024) };
+    const longFile = await write(1, "/one", [custom("Early title"), padding, custom("Final rename"), ai("Later generated title")]);
+    await write(2, "/two", [ai("Generated only")]);
+    await write(3, "/group", [custom("First chat")]);
+    await write(4, "/group", [custom("Second chat")]);
+    await write(5, "/middle", [padding, custom("Outside both windows"), padding]);
+    await write(6, "/masked", [ai("Synthetic Bearer " + "X".repeat(40))]);
+    const list = (options = {}) => listRoutableClaudeProjects({ claudeHome: root, ...options });
+    const { result, reads } = await withSourceReads(dir, () => list(), { measureWindows: true });
+    assert.ifError(result.error);
+    const byPath = new Map(result.value.map(project => [project.cwd, project]));
+    assert.equal(byPath.get("/one").sessionTitle, "Final rename");
+    assert.equal(byPath.get("/two").sessionTitle, "Generated only");
+    assert.equal(byPath.get("/middle").sessionTitle, "Opening prompt");
+    assert.equal(byPath.get("/masked").sessionTitle, "Synthetic Bearer <REDACTED>");
+    assert.equal(byPath.get("/group").sessionCount, 2);
+    assert.equal(Object.hasOwn(byPath.get("/group"), "sessionTitle"), false);
+    assert.equal(reads.filter(read => !read.stream).length, 4, "only singleton transcripts receive title windows");
+    const physical = reads.filter(probe => probe.file === longFile);
+    assert.equal(physical.find(probe => !probe.stream).bytes, 128 * 1024);
+    const budget = 160 * 1024;
+    const reduced = await withSourceReads(dir, () => list({ maxRouteReadBytes: budget }), { measureWindows: true });
+    assert.ifError(reduced.result.error);
+    const total = reduced.reads.filter(probe => probe.file === longFile)
+      .reduce((n, probe) => n + (probe.stream?.bytesRead ?? probe.bytes), 0);
+    assert.ok(total <= budget, "routing, physical read-ahead and extra title reads share the allowance");
+    assert.equal(reduced.result.value.find(project => project.cwd === "/one").sessionTitle, "Final rename");
+    const { result: limited, reads: smallReads } = await withSourceReads(dir, () => list({ maxRouteReadBytes: 512 }));
+    assert.ifError(limited.error);
+    assert.equal(limited.value.find(project => project.cwd === "/one").sessionTitle, "Opening prompt");
+    assert.equal(smallReads.filter(read => read.file === longFile).length, 1, "read-ahead consumed the allowance; no extra title read");
+    const plain = await list({ includeSessionTitles: false });
+    assert.ok(plain.every(project => !Object.hasOwn(project, "sessionTitle")));
+    assert.equal(plain.find(project => project.cwd === "/one").binding, byPath.get("/one").binding);
+  } finally {
+    await fs.rm(root, { recursive: true, force: true });
+  }
+});
+
 test("the routing budget reads every record whose line ends within it", async () => {
   const root = await tempRoot("claude-route-budget-");
   try {
@@ -1630,6 +1714,54 @@ function decodeDisplay(shown) {
   }
   return out;
 }
+
+test("Claude home resolves local parent links, and rejects remote link text before touching projects", async (t) => {
+  const root = await tempRoot("claude-local-home-");
+  t.after(() => fs.rm(root, { recursive: true, force: true }));
+  const profile = path.join(root, "profile");
+  const home = path.join(profile, ".claude");
+  const alias = path.join(root, "profile-link");
+  const id = "e5333333-2222-4222-8222-222222222222";
+  await writeJsonl(path.join(home, "projects", "synthetic", id + ".jsonl"), minimalSession(id, ALPHA_CWD));
+  await fs.symlink(profile, alias, "junction");
+  const linked = path.join(alias, ".claude");
+  t.mock.method(os, "homedir", () => alias);
+  const choices = [{ claudeHome: linked }, { env: { CLAUDE_CONFIG_DIR: linked } }, { env: {} }];
+  for (const options of [{ claudeHome: home }, ...choices]) {
+    const [item] = await listRoutableClaudeProjects(options);
+    assert.equal(item.cwd, ALPHA_CWD);
+    assert.ok(item.binding);
+  }
+  const archive = { outputDirectory: path.join(root, "out"), scope: "all", createExportSubdirectory: true };
+  assert.equal((await exportClaudeCodeArchive({ ...archive, claudeHome: linked })).exportedSessionCount, 1);
+
+  // Replace only the stored link text. No network filesystem is needed or contacted.
+  let target;
+  const readlink = fs.readlink;
+  t.mock.method(fs, "readlink", (file, ...rest) => file === alias ? target : readlink(file, ...rest));
+  const forbidden = [];
+  for (const method of ["lstat", "realpath", "opendir", "open", "stat"]) {
+    const original = fs[method];
+    t.mock.method(fs, method, (file, ...rest) => {
+      if (String(file).includes("synthetic-server") || String(file).toLowerCase().split(path.sep).includes("projects")) {
+        forbidden.push([method, file]);
+        throw new Error("Unexpected access to a rejected source");
+      }
+      return original(file, ...rest);
+    });
+  }
+  for (target of ["\\\\synthetic-server\\share", "//synthetic-server/share", "\\\\.\\synthetic-server", "\\\\?\\UNC\\synthetic-server\\share", "\\Device\\synthetic-server"]) {
+    for (const options of [...choices, { claudeHome: target }]) {
+      await assert.rejects(listClaudeCodeProjects(options), { code: "UNSAFE_EXPORT_PATH" });
+      await assert.rejects(listRoutableClaudeProjects(options), { code: "UNSAFE_EXPORT_PATH" });
+      await assert.rejects(exportClaudeCodeArchive({ ...archive, ...options }), { code: "UNSAFE_EXPORT_PATH" });
+    }
+  }
+  t.mock.method(os, "homedir", () => "//synthetic-server/share");
+  await assert.rejects(listRoutableClaudeProjects({ env: {} }), { code: "UNSAFE_EXPORT_PATH" });
+  assert.deepEqual(forbidden, []);
+  assert.equal((await fs.readdir(archive.outputDirectory)).length, 1);
+});
 
 test("the projects folder is bound to the Claude Code home before it is listed", async () => {
   const root = await tempRoot("claude-projects-root-");

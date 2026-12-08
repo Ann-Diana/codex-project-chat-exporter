@@ -1,8 +1,8 @@
 {
   "name": "codex-project-chat-exporter-vscode",
-  "displayName": "Codex Project Chat Exporter",
-  "description": "Export OpenAI Codex chat history locally to Markdown, HTML, Word (DOCX) and searchable PDF. Current project, previous projects or all sessions.",
-  "version": "0.2.32",
+  "displayName": "Codex & Claude Code Chat Exporter",
+  "description": "Export OpenAI Codex and Claude Code chat history locally to Markdown, HTML, Word (DOCX) and searchable PDF. Current project, previous projects or all sessions.",
+  "version": "0.2.38",
   "publisher": "ann-diana",
   "license": "MIT",
   "pricing": "Free",
@@ -25,6 +25,8 @@
   "keywords": [
     "Codex",
     "Codex export",
+    "Claude Code",
+    "Claude Code export",
     "OpenAI Codex",
     "Codex CLI",
     "Codex Desktop",
@@ -70,23 +72,23 @@
     "commands": [
       {
         "command": "codexArchive.export",
-        "title": "Codex Export: Export…"
+        "title": "Chat Exporter: Export…"
       },
       {
         "command": "codexArchive.openLatestArchive",
-        "title": "Codex Export: Open Latest Export"
+        "title": "Chat Exporter: Open Latest Export"
       },
       {
         "command": "codexArchive.openExportFolder",
-        "title": "Codex Export: Open Export Folder"
+        "title": "Chat Exporter: Open Export Folder"
       },
       {
         "command": "codexArchive.openSettings",
-        "title": "Codex Export: Extension Settings"
+        "title": "Chat Exporter: Extension Settings"
       }
     ],
     "configuration": {
-      "title": "Codex Project Chat Exporter",
+      "title": "Codex & Claude Code Chat Exporter",
       "properties": {
         "codexProjectChatExporter.outputDirectory": {
           "type": "string",
@@ -99,6 +101,12 @@
           "default": "",
           "scope": "machine",
           "description": "Optional absolute local Codex home folder. Leave empty to use CODEX_HOME or the default local .codex folder."
+        },
+        "codexProjectChatExporter.claudeHome": {
+          "type": "string",
+          "default": "",
+          "scope": "machine",
+          "description": "Optional absolute local Claude Code home directory. Leave empty to use CLAUDE_CONFIG_DIR or the default .claude folder. Configure in User settings."
         },
         "codexProjectChatExporter.pathStyle": {
           "type": "string",
@@ -113,7 +121,7 @@
           "type": "boolean",
           "default": false,
           "scope": "application",
-          "description": "Include potentially sensitive Tool, Browser and view_image content and their assets in Markdown, HTML, DOCX and PDF reading views. When disabled, those records and assets are excluded from reading views."
+          "description": "Include potentially sensitive tool calls, results and their assets in reading views (including Browser and view_image). Enable this to export Claude Code previews stored in tool results. Images embedded in your own messages are included with either setting."
         },
         "codexProjectChatExporter.diagnosticOutput": {
           "type": "boolean",
@@ -126,7 +134,7 @@
       "activitybar": [
         {
           "id": "codexArchive",
-          "title": "Codex Exporter",
+          "title": "Chat Exporter",
           "icon": "images/exporter.svg"
         }
       ]
@@ -135,7 +143,7 @@
       "codexArchive": [
         {
           "id": "codexArchive.actions",
-          "name": "Codex Exporter",
+          "name": "Chat Exporter",
           "icon": "images/exporter.svg"
         }
       ]

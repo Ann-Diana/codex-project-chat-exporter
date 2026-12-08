@@ -60,6 +60,12 @@ async function captureRenderedPdfFragments(options) {
   const originalFragment = PDFDocument.prototype._fragment;
   PDFDocument.prototype._fragment = function captureFragment(text, x, y, textOptions) {
     const originalAddContent = this.addContent;
+    const originalLink = this.link;
+    const links = [];
+    this.link = function captureLink(left, top, width, height, target, options) {
+      links.push({ left, top, width, height, target });
+      return originalLink.call(this, left, top, width, height, target, options);
+    };
     let matrixY;
     this.addContent = function captureContent(command) {
       const tokens = String(command).split(" ");
@@ -69,6 +75,7 @@ async function captureRenderedPdfFragments(options) {
     try {
       return originalFragment.call(this, text, x, y, textOptions);
     } finally {
+      this.link = originalLink;
       this.addContent = originalAddContent;
       if (matrixY !== undefined) {
         fragments.push({
@@ -82,6 +89,7 @@ async function captureRenderedPdfFragments(options) {
           fontSize: this._fontSize,
           lineHeight: this.currentLineHeight(true),
           requestedBaseline: textOptions.baseline,
+          links,
         });
       }
     }
@@ -122,6 +130,51 @@ async function captureSyntheticLayout(text, recordOrdinal = 1) {
   const messages = [createDocumentMessage({ sessionId, recordOrdinal, role: DOCUMENT_ROLE.USER, label: "User", text })];
   return captureRenderedPdfFragments({ header, messages, resolveAsset: async () => null });
 }
+
+test("content headings are subordinate to role labels without changing inline text", async () => {
+  const { fragments } = await captureSyntheticLayout("# **Section heading**\n\nOrdinary paragraph.");
+  const role = fragmentContaining(fragments, "User");
+  const heading = fragmentContaining(fragments, "**Section heading**");
+  const body = fragmentContaining(fragments, "Ordinary paragraph.");
+  assert.ok(heading.fontSize < role.fontSize);
+  assert.equal(heading.x, role.x);
+  assert.equal(heading.fontSize, 11.5);
+  assert.equal(body.x, role.x);
+  assertLineMarkersDoNotOverlap(fragments, ["User", "**Section heading**", "Ordinary paragraph."]);
+});
+
+test("only visible hyperlink fragments emit link annotations, including after wrapping", async () => {
+  const other = "https://example.invalid/second";
+  const plain = " PLAIN_TEXT".repeat(36);
+  const { fragments } = await captureSyntheticLayout(`PREFIX [WRAPPED](${LONG_URL})${plain} [SECOND](${other}) SUFFIX\nNEXT_LINE`);
+  for (const marker of ["PREFIX", "PLAIN_TEXT", "SUFFIX", "NEXT_LINE"]) {
+    const matches = fragments.filter(fragment => fragment.text.includes(marker));
+    assert.ok(matches.length >= (marker === "PLAIN_TEXT" ? 2 : 1));
+    for (const fragment of matches) assert.deepEqual(fragment.links, [], marker);
+  }
+  for (const [label, target] of [["WRAPPED", LONG_URL], ["SECOND", other]]) {
+    const linked = fragments.filter(fragment => fragment.links.some(link => link.target === target));
+    assert.ok(linked.length >= (target === LONG_URL ? 2 : 1));
+    assert.equal(linked.map(fragment => fragment.text).join("").replaceAll(" ", ""), `${label}(${target})`);
+    for (const fragment of linked) {
+      assert.equal(fragment.links.length, 1);
+      const [link] = fragment.links;
+      assert.equal(link.left, fragment.x);
+      assert.equal(link.top, fragment.top);
+      assert.ok(link.width > 0 && link.height > 0);
+    }
+  }
+});
+
+test("a wrapped reading notice leaves space before the first runtime context label", async () => {
+  const id = "notice-layout";
+  const header = createSessionDocumentHeader({ id, readingNotice: "Reading notice. ".repeat(18) + "NOTICE_END" });
+  const messages = [createDocumentMessage({ sessionId: id, recordOrdinal: 1, role: DOCUMENT_ROLE.RUNTIME_CONTEXT, label: "Probable runtime context", text: "Context body." })];
+  const { fragments } = await captureRenderedPdfFragments({ header, messages, resolveAsset: async () => null });
+  const [notice, role] = assertLineMarkersDoNotOverlap(fragments, ["NOTICE_END", "Probable runtime context"]);
+  assert.equal(notice.page, role.page);
+  assert.ok(role.top - (notice.top + notice.lineHeight) >= 9);
+});
 
 async function withoutNetwork(action) {
   const blocked = () => { throw new Error("unexpected network access"); };

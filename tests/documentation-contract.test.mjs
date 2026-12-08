@@ -66,12 +66,12 @@ const approvedVsixBadges = [
   },
 ];
 const publicImages = new Map([
-  ["docs/assets/codex-project-chat-exporter-hero.png", "36a0a0923c97c040d85d16e9584a80b997c8b265d93a5d8cb7a01b08c07dd311"],
+  ["docs/assets/codex-project-chat-exporter-hero.png", "61fb3a031cef1976be118648c97e6519b5cf54b1c8fdc9e38d507a467f96ad51"],
   ["docs/screenshots/export-html-images.png", "0f1aaeab8e30fb642dea7bd147b4a1dddbbeb92623343cbef8af13a63cd21edd"],
   ["docs/screenshots/export-docx-images.png", "d93212878b708acff4e0c3f56add910ad15e8ffd9e6f3fe9b582a0dce56dd96d"],
   ["docs/screenshots/export-pdf-images.png", "333e676763748332faf291683c9a35f6ca17fb48d5518a392eb4c9b33983b7dd"],
   ["docs/screenshots/export-output-overview.png", "31d11787d57d1355ab15b5f9eb0617fe8d0eff4387c69b8c2a67cae45528dfb8"],
-  ["integrations/vscode/images/codex-project-chat-exporter-hero.png", "36a0a0923c97c040d85d16e9584a80b997c8b265d93a5d8cb7a01b08c07dd311"],
+  ["integrations/vscode/images/codex-project-chat-exporter-hero.png", "61fb3a031cef1976be118648c97e6519b5cf54b1c8fdc9e38d507a467f96ad51"],
   ["integrations/vscode/images/01-scope-picker.png", "78ba8cf95d07d48be0eb06a773ac702aac02d3155a760aaf0da664f7646ab5b0"],
   ["integrations/vscode/images/02-project-history-picker.png", "437b751ede0c909e6b188b0dfaddaffc066d87ba4b7f1ee3f7e9f64463c31fd5"],
   ["integrations/vscode/images/03-document-format-picker.png", "5167954996b948e269b8db5c3236f5297fb81ecfd6128f9c25542862254c91bf"],
@@ -419,11 +419,14 @@ test("public documentation keeps scope, format, privacy and version contracts co
   assert.ok(releasePreparation.indexOf("## Unreleased") < releasePreparation.indexOf("## 0.3.1 – 2026-09-06"));
   assert.ok(releasePreparation.includes("The latest published release is `v0.4.0`, dated 2026-09-23."));
 
-  const candidateNotes = version => normalizeTextLineEndings(extensionChangelog).split("## " + version + " – Unreleased\n")[1].split("\n## ")[0].trim();
+  const candidateNotes = version => {
+    const heading = ["0.2.35", "0.2.36", "0.2.37", "0.2.38"].includes(version) ? "## " + version : `## ${version} – Unreleased`;
+    return markdownSection(extensionChangelog, heading).slice(heading.length).trim();
+  };
   const sources = markdownLinkTargets(candidateNotes("0.2.20"));
   assert.ok(sources.some(target => target === "https://openai.com/daybreak/red-team/"), "the 0.2.20 notes must link to the Daybreak Red Team source");
   const rootUnreleased = normalizeTextLineEndings(changelog).split("## Unreleased\n")[1].split("## 0.4.0 – 2026-09-23")[0].trim();
-  const candidates = ["0.2.32", "0.2.31", "0.2.30", "0.2.29", "0.2.28", "0.2.27", "0.2.26", "0.2.25", "0.2.24", "0.2.23", "0.2.22", "0.2.21", "0.2.20"];
+  const candidates = ["0.2.38", "0.2.37", "0.2.36", "0.2.35", "0.2.34", "0.2.33", "0.2.32", "0.2.31", "0.2.30", "0.2.29", "0.2.28", "0.2.27", "0.2.26", "0.2.25", "0.2.24", "0.2.23", "0.2.22", "0.2.21", "0.2.20"];
   assert.equal(rootUnreleased, candidates.map(version => "### VS Code extension candidate " + version + "\n\n" + candidateNotes(version)).join("\n\n"));
 
   const rootPackage = JSON.parse(await fs.readFile(path.join(repositoryRoot, "package.json"), "utf8"));
@@ -432,7 +435,7 @@ test("public documentation keeps scope, format, privacy and version contracts co
   assert.equal(lockfile.version, rootPackage.version);
   assert.equal(lockfile.packages[""].version, rootPackage.version);
   const extensionPackage = JSON.parse(await fs.readFile(path.join(repositoryRoot, "integrations", "vscode", "package.json"), "utf8"));
-  assert.equal(extensionPackage.version, "0.2.32");
+  assert.equal(extensionPackage.version, "0.2.38");
   assert.equal(extensionPackage.contributes.configuration.properties["codexProjectChatExporter.outputDirectory"].description, "Absolute local base folder. Each export creates a new dated subfolder inside it. If empty, choose a base folder for each export.");
   assert.equal(extensionPackage.publisher, "ann-diana");
   assert.equal(extensionPackage.name, "codex-project-chat-exporter-vscode");
@@ -555,7 +558,7 @@ test("root README keeps the three entry points and their runtime requirements ac
     assert.ok(entryPointSection.includes(entryPoint), entryPoint);
   }
   for (const requirement of [
-    "local Codex session data", "VS Code Desktop 1.101+", "packaged VSIX",
+    "local Codex or Claude Code session data", "The Windows launcher reads Codex sessions.", "VS Code Desktop 1.101+", "packaged VSIX",
     "No separate Node.js installation", "Node.js 22+", "package dependencies",
     "Microsoft Word", "LibreOffice",
   ]) assert.ok(requirements.includes(requirement), requirement);
@@ -575,7 +578,7 @@ test("root README keeps the three entry points and their runtime requirements ac
 
 test("root README references the approved local visuals and output targets", async () => {
   const readme = await fs.readFile(path.join(repositoryRoot, "README.md"), "utf8");
-  const heroImage = '<img src="docs/assets/codex-project-chat-exporter-hero.png" alt="Illustration of Codex chat windows being exported" width="820">';
+  const heroImage = '<img src="docs/assets/codex-project-chat-exporter-hero.png" alt="Chat export illustration with Word, PDF, Markdown, HTML, JSONL and assets" width="820">';
   const compositeTarget = "docs/screenshots/export-output-overview.png";
   const compositeAlt = "Synthetic export overview showing an HTML index, an editable Word document and a searchable PDF";
   const compositeImage = `<img src="${compositeTarget}" alt="${compositeAlt}" width="700">`;

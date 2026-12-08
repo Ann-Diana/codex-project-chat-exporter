@@ -1,6 +1,6 @@
-# Codex Project Chat Exporter
+# Codex & Claude Code Chat Exporter
 
-Export your local OpenAI Codex conversations to Markdown, HTML, editable Word documents and searchable PDFs.
+Export your local Codex and Claude Code conversations to Markdown, HTML, editable Word documents and searchable PDFs.
 
 **[Install from Visual Studio Marketplace](https://marketplace.visualstudio.com/items?itemName=ann-diana.codex-project-chat-exporter-vscode)** · Free and open source · No separate Node.js installation for the extension
 
@@ -12,23 +12,23 @@ Keep a readable record of a project's decisions, review an earlier session or pr
 [![Tests](https://img.shields.io/github/actions/workflow/status/Ann-Diana/codex-project-chat-exporter/test.yml?branch=main&style=flat-square&label=tests)](https://github.com/Ann-Diana/codex-project-chat-exporter/actions/workflows/test.yml)
 
 <p>
-  <img src="docs/assets/codex-project-chat-exporter-hero.png" alt="Illustration of Codex chat windows being exported" width="820">
+  <img src="docs/assets/codex-project-chat-exporter-hero.png" alt="Chat export illustration with Word, PDF, Markdown, HTML, JSONL and assets" width="820">
 </p>
 
 > **Direct DOCX and PDF generation – locally, from the same readable document model, without Word, LibreOffice or cloud conversion.**
 
-Markdown, HTML, DOCX and PDF follow the same selected session content in the same order. Selected images appear inline and also remain in the deduplicated asset folder.
+Markdown, HTML, DOCX and PDF follow the same selected session content in the same order. PNG and JPEG images appear inline and remain in the deduplicated asset folder. WebP previews appear in Markdown and HTML, with filename references in Word and PDF.
 
 - Export the current workspace, another recorded project or all local sessions.
 - Reconstruct paginated fork histories from validated local rollout references.
 - Get Markdown, responsive HTML, manifests and optional verified source snapshots.
-- Local and read-only toward original Codex data. No telemetry, import or repair.
+- Local and read-only toward original session data. No telemetry, import or repair.
 
-> Unofficial project. Not affiliated with, endorsed by or supported by OpenAI.
+> Unofficial project. Not affiliated with, endorsed by or supported by OpenAI or Anthropic.
 
 ## Requirements
 
-All entry points require local Codex session data.
+Choose a source with local Codex or Claude Code session data. The Windows launcher reads Codex sessions.
 
 - **VS Code extension:** VS Code Desktop 1.101+ and the Marketplace extension or a packaged VSIX. No separate Node.js installation is required.
 - **Windows launcher:** a prepared project checkout with package dependencies installed. At runtime, the launcher uses Node.js 22+ from `PATH` or the known Codex Desktop runtime.
@@ -38,7 +38,7 @@ DOCX and PDF generation does not require Microsoft Word or LibreOffice.
 
 ## See the output
 
-The Windows launcher, VS Code extension and direct Node.js CLI use the same export core. The following outputs use synthetic demo data and can be created through any of these entry points.
+The extension and CLI share the renderers for both sources. The following outputs use synthetic demo data.
 
 <p>
   <a href="docs/screenshots/export-output-overview.png"><img src="docs/screenshots/export-output-overview.png" alt="Synthetic export overview showing an HTML index, an editable Word document and a searchable PDF" width="700"></a>
@@ -50,13 +50,13 @@ Full-size originals: [HTML index](docs/screenshots/export-html-images.png) · [E
 
 | Entry point | Best for | Start |
 | --- | --- | --- |
-| Windows launcher | Interactive export outside VS Code | Double-click or run `export-codex-project-chats.cmd` |
-| Visual Studio Code extension | Guided export inside VS Code | Install from the [Marketplace](https://marketplace.visualstudio.com/items?itemName=ann-diana.codex-project-chat-exporter-vscode) or from a VSIX, then run `Codex Export: Export…` |
+| Windows launcher | Interactive Codex export outside VS Code | Double-click or run `export-codex-project-chats.cmd` |
+| Visual Studio Code extension | Guided export inside VS Code | Install from the [Marketplace](https://marketplace.visualstudio.com/items?itemName=ann-diana.codex-project-chat-exporter-vscode) or from a VSIX, then run `Chat Exporter: Export…` |
 | Direct Node.js CLI | Cross-platform use and automation | Run `node .\bin\export-codex-project-chats.mjs` with explicit options |
 
 ## Windows launcher
 
-The Windows launcher is the interactive Windows menu for the same export core. From a prepared project folder, double-click `export-codex-project-chats.cmd` or start it in a terminal.
+The Windows launcher provides an interactive Codex export menu. From a prepared project folder, double-click `export-codex-project-chats.cmd` or start it in a terminal.
 
 Before using the Windows launcher or Direct CLI from a fresh Git checkout, prepare it with Node.js 22+ and the project dependencies:
 
@@ -74,24 +74,24 @@ Its menu exports all detected sessions or one project, lists projects and sessio
 
 ## Visual Studio Code quick start
 
-Install `ann-diana.codex-project-chat-exporter-vscode` in VS Code Desktop from the [Marketplace](https://marketplace.visualstudio.com/items?itemName=ann-diana.codex-project-chat-exporter-vscode). A manual VSIX installation remains available as described in the [extension README](integrations/vscode/README.md). Then run **Codex Export: Export…**.
+Install `ann-diana.codex-project-chat-exporter-vscode` in VS Code Desktop from the [Marketplace](https://marketplace.visualstudio.com/items?itemName=ann-diana.codex-project-chat-exporter-vscode). A manual VSIX installation remains available as described in the [extension README](integrations/vscode/README.md). Then run **Chat Exporter: Export…**.
 
 VS Code must trust the local workspace before the extension can run; the packaged extension does not support untrusted workspaces.
 
 The command asks in this order:
 
-1. scope: **Current Workspace**, **Project from Codex history…** or **All Sessions**;
+1. source (**Codex** or **Claude Code**), then **Current Workspace**, a project from that source’s history or **All Sessions**;
 2. metadata association and, when required, confirmation of a historical recorded path;
-3. profile: **Complete export**, **Readable export** or **Source snapshots**;
+3. profile: **Complete export**, **Readable export** or, for Codex, **Source snapshots**;
 4. format: **Standard formats only**, **Add DOCX**, **Add PDF** or **Add DOCX and PDF**;
 5. base folder for a new dated export subfolder;
 6. export.
 
-**Current Workspace** compares the open local workspace with stored `cwd` metadata by exact lexical path identity. It does not inspect arbitrary workspace files and does not fall back to fuzzy project matching. **Project from Codex history…** lists the recorded metadata paths even if the old folder no longer exists.
+**Current Workspace** compares the open local workspace with stored `cwd` metadata by exact lexical path identity. It does not inspect arbitrary workspace files and does not fall back to fuzzy project matching. The history picker lists recorded paths even if the old folder no longer exists.
 
 ## Direct CLI
 
-The MJS entry point is the non-interactive CLI for the same export core.
+The MJS entry point is the non-interactive CLI for the Codex export core. For Claude Code, see the [source and CLI guide](docs/claude-code-source.md).
 
 Show the complete option and exit-code contract:
 
@@ -181,8 +181,8 @@ DOCX and PDF may have different page counts because their layout engines differ.
 ## Project selection and paths
 
 - **Current Workspace** uses exact stored-path identity for the local VS Code workspace.
-- **Project from Codex history…** shows bounded first-record `cwd` metadata, recorded spelling variants, counts, source bytes and date range.
-- **All Sessions** includes all detected active and archived local sessions.
+- **Project from Codex history…** or **Project from Claude Code history…** selects an original recorded path for either source. The Codex picker also shows spelling variants, counts, source bytes and date range.
+- **All Sessions** includes all local sessions detected for the selected source.
 - CLI `--recorded-project` is the exact identity equivalent. CLI `--project` is the unchanged fuzzy legacy search.
 
 `pathStyle` is a path and filename presentation setting, not an export profile. The default short style uses names such as `md/p001-project/s0001.md`. The readable style uses longer timestamp and title-based names through `--readable-paths` or the VS Code **Path Style** setting.
@@ -211,7 +211,7 @@ The direct CLI routes the first SIGINT through the shared abort signal and exits
 ## Privacy and local processing
 
 - The application has no telemetry, uploader or application-level remote fetch for export content.
-- It reads local Codex session stores and the configured session index. It does not collect arbitrary files from the selected workspace.
+- It reads the selected local session store, including the session index for Codex. It does not collect arbitrary files from the selected workspace.
 - Embedded image payloads can be decoded into `assets/`; local-path and remote attachment references are not copied or downloaded.
 - Controlled HTTP and HTTPS hyperlinks may remain clickable without being fetched. `file:`, UNC, device, JavaScript, launch and other active targets are blocked in DOCX and PDF.
 - A configured filesystem destination can still be network-backed. The application cannot prove every operating-system network filesystem case.
