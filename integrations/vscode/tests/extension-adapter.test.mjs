@@ -123,7 +123,7 @@ const extensionPackage = JSON.parse(await fsp.readFile(path.resolve(path.dirname
   ]);
   assert.equal("codexProjectChatExporter.includeOriginalJsonl" in extensionPackage.contributes.configuration.properties, false);
   assert.equal("codexProjectChatExporter.exportProfile" in extensionPackage.contributes.configuration.properties, false);
-  assert.equal(extensionPackage.version, "0.2.37", "the Marketplace candidate must install as a distinguishable extension version");
+  assert.equal(extensionPackage.version, "0.2.38", "the Marketplace candidate must install as a distinguishable extension version");
   assert.equal(extensionPackage.contributes.configuration.properties["codexProjectChatExporter.diagnosticOutput"].default, false);
   assert.equal(extensionPackage.contributes.configuration.properties["codexProjectChatExporter.outputDirectory"].scope, "machine");
   assert.equal(extensionPackage.contributes.configuration.properties["codexProjectChatExporter.codexHome"].scope, "machine");
@@ -157,14 +157,14 @@ const extensionPackage = JSON.parse(await fsp.readFile(path.resolve(path.dirname
 {
   const buildTemp = await fsp.realpath(await fsp.mkdtemp(path.join(os.tmpdir(), "codex-vsix-build-success-")));
   const distDir = path.join(buildTemp, "dist");
-  const currentCandidate = path.join(distDir, "codex-project-chat-exporter-vscode-0.2.37.vsix");
+  const currentCandidate = path.join(distDir, "codex-project-chat-exporter-vscode-0.2.38.vsix");
   await fsp.mkdir(distDir, { recursive: true });
   await fsp.writeFile(currentCandidate, "previous candidate", "utf8");
   const result = await buildVsix({
     distDir,
     archiveWriter: async ({ archivePath }) => fsp.writeFile(archivePath, "synthetic VSIX", "utf8"),
   });
-  assert.equal(path.basename(result.vsixPath), "codex-project-chat-exporter-vscode-0.2.37.vsix");
+  assert.equal(path.basename(result.vsixPath), "codex-project-chat-exporter-vscode-0.2.38.vsix");
   assert.equal(await fsp.readFile(result.vsixPath, "utf8"), "synthetic VSIX", "the exact canonical candidate may be replaced in a controlled publication step");
   assert.equal((await fsp.stat(result.vsixPath)).isFile(), true);
   assert.equal(await fsp.stat(result.stage).then(() => true, () => false), false, "successful builds must remove their stage directory");
@@ -2784,6 +2784,28 @@ for (const allow of [false, true]) {
     assert.deepEqual(fake.messages.filter(message => message.type === "info").map(message => message.actions),
       [[{ modal: true, detail: paths[1] }]]);
     assert.equal(context.globalState.get(STATE_LAST_SUCCESS), undefined);
+    assert.deepEqual(await fsp.readdir(base), []);
+  }
+  for (const projects of [
+    [{ cwd: "/" + "a".repeat(8192), sessionCount: 2 }],
+    [{ cwd: "/short", sessionCount: 1, sessionTitle: "\u202e".repeat(16384) }],
+    Array.from({ length: 4096 }, (_, index) => ({ cwd: "/a/" + index + "\u202e".repeat(32), sessionCount: 1 })),
+  ]) {
+    let formatted = 0;
+    const runtime = { ...claude, listRoutableClaudeProjects: async () => projects, displayField(...args) {
+      formatted++;
+      return claude.displayField(...args);
+    } };
+    const { run, context } = await setup({
+      inspectQuickPick() { assert.fail("A partial history must never be shown"); },
+      quickPickSelector: items => items.find(item => item.source === "claude-code" || item.scope === "recorded-project"),
+    }, runtime);
+    const previous = { version: 1, outputDirectory: "/previous-success" };
+    context.globalState.values.set(STATE_LAST_SUCCESS, previous);
+    await assert.rejects(run, { code: "CLAUDE_PICKER_DISPLAY_LIMIT" });
+    if (projects.length === 1) assert.equal(formatted, 0, "oversize paths and titles are rejected before formatting");
+    else assert.ok(formatted > 0 && formatted < 2 * projects.length, "the aggregate limit stops formatting early");
+    assert.equal(context.globalState.get(STATE_LAST_SUCCESS), previous);
     assert.deepEqual(await fsp.readdir(base), []);
   }
   const opts = await setup({ warningSelector: (_, actions) => actions.find(a => a === "All Claude Code sessions") });

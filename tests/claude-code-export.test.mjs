@@ -1715,6 +1715,54 @@ function decodeDisplay(shown) {
   return out;
 }
 
+test("Claude home resolves local parent links, and rejects remote link text before touching projects", async (t) => {
+  const root = await tempRoot("claude-local-home-");
+  t.after(() => fs.rm(root, { recursive: true, force: true }));
+  const profile = path.join(root, "profile");
+  const home = path.join(profile, ".claude");
+  const alias = path.join(root, "profile-link");
+  const id = "e5333333-2222-4222-8222-222222222222";
+  await writeJsonl(path.join(home, "projects", "synthetic", id + ".jsonl"), minimalSession(id, ALPHA_CWD));
+  await fs.symlink(profile, alias, "junction");
+  const linked = path.join(alias, ".claude");
+  t.mock.method(os, "homedir", () => alias);
+  const choices = [{ claudeHome: linked }, { env: { CLAUDE_CONFIG_DIR: linked } }, { env: {} }];
+  for (const options of [{ claudeHome: home }, ...choices]) {
+    const [item] = await listRoutableClaudeProjects(options);
+    assert.equal(item.cwd, ALPHA_CWD);
+    assert.ok(item.binding);
+  }
+  const archive = { outputDirectory: path.join(root, "out"), scope: "all", createExportSubdirectory: true };
+  assert.equal((await exportClaudeCodeArchive({ ...archive, claudeHome: linked })).exportedSessionCount, 1);
+
+  // Replace only the stored link text. No network filesystem is needed or contacted.
+  let target;
+  const readlink = fs.readlink;
+  t.mock.method(fs, "readlink", (file, ...rest) => file === alias ? target : readlink(file, ...rest));
+  const forbidden = [];
+  for (const method of ["lstat", "realpath", "opendir", "open", "stat"]) {
+    const original = fs[method];
+    t.mock.method(fs, method, (file, ...rest) => {
+      if (String(file).includes("synthetic-server") || String(file).toLowerCase().split(path.sep).includes("projects")) {
+        forbidden.push([method, file]);
+        throw new Error("Unexpected access to a rejected source");
+      }
+      return original(file, ...rest);
+    });
+  }
+  for (target of ["\\\\synthetic-server\\share", "//synthetic-server/share", "\\\\.\\synthetic-server", "\\\\?\\UNC\\synthetic-server\\share", "\\Device\\synthetic-server"]) {
+    for (const options of [...choices, { claudeHome: target }]) {
+      await assert.rejects(listClaudeCodeProjects(options), { code: "UNSAFE_EXPORT_PATH" });
+      await assert.rejects(listRoutableClaudeProjects(options), { code: "UNSAFE_EXPORT_PATH" });
+      await assert.rejects(exportClaudeCodeArchive({ ...archive, ...options }), { code: "UNSAFE_EXPORT_PATH" });
+    }
+  }
+  t.mock.method(os, "homedir", () => "//synthetic-server/share");
+  await assert.rejects(listRoutableClaudeProjects({ env: {} }), { code: "UNSAFE_EXPORT_PATH" });
+  assert.deepEqual(forbidden, []);
+  assert.equal((await fs.readdir(archive.outputDirectory)).length, 1);
+});
+
 test("the projects folder is bound to the Claude Code home before it is listed", async () => {
   const root = await tempRoot("claude-projects-root-");
   try {

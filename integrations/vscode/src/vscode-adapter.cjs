@@ -177,8 +177,10 @@ function createExtensionAdapter(vscode, injected = {}) {
       throw new Error("Claude Code export requires a local VS Code window.");
     }
     const configured = getUserOnlyConfigValue("claudeHome", "");
-    const claudeHome = validateLocalAbsolutePath(configured || process.env.CLAUDE_CONFIG_DIR || deps.path.join(deps.os.homedir(), ".claude"), CONFIG_SECTION + ".claudeHome");
-    if (!claudeHome) return null;
+    const override = configured || process.env.CLAUDE_CONFIG_DIR;
+    const homeRoot = validateLocalAbsolutePath(override || deps.os.homedir(), CONFIG_SECTION + ".claudeHome");
+    if (!homeRoot) return null;
+    const claudeHome = override ? homeRoot : deps.path.join(homeRoot, ".claude");
     const exporter = await deps.loadExporter(context, "claude-code");
     const prepared = { exporter, claudeHome };
     if (scope === "all") return { ...prepared, scopeOptions: { scope: "all" } };
@@ -219,25 +221,36 @@ function createExtensionAdapter(vscode, injected = {}) {
         return null;
       }
       const show = value => exporter.displayField(value, character => character === "$" || character === "\uFFFD");
-      const items = projects.map(project => {
+      const items = [];
+      let remaining = 1024 * 1024; // UTF-16 code units, including a fixed allowance per item.
+      for (const project of projects) {
+        const title = project.sessionCount === 1 && project.sessionTitle;
+        // displayField emits at most six units per input unit. Reserve two path
+        // copies (label and tooltip), one heading and space for counts/dialog text
+        // before basename, escaping or concatenation can allocate display strings.
+        const cost = 256 + 12 * project.cwd.length + 6 * (title || project.cwd).length;
+        if (cost > 64 * 1024 || cost > remaining) {
+          throw createAdapterError("CLAUDE_PICKER_DISPLAY_LIMIT", "Claude Code project history exceeds the display limit. The project list could not be shown in full. Choose Current Workspace or use the CLI to select a project.");
+        }
+        remaining -= cost;
         const pathStyle = project.cwd.startsWith("/") ? path.posix : path.win32;
         const fullPath = show(project.cwd);
-        const folder = show(pathStyle.basename(project.cwd) || project.cwd);
         const count = formatSessionCount(project.sessionCount);
-        const heading = project.sessionCount === 1 ? (show(project.sessionTitle || "") || folder) : folder + " · " + count;
-        return {
-          label: heading === fullPath ? fullPath : `${heading}  ·  ${fullPath}`,
+        const name = show(title || pathStyle.basename(project.cwd) || project.cwd);
+        const heading = project.sessionCount === 1 ? name : name + " · " + count;
+        items.push({
+          label: heading === fullPath ? fullPath : heading + "  ·  " + fullPath,
           description: project.sessionCount === 1 ? count : undefined,
           buttons: [{ iconPath: new vscode.ThemeIcon("info"), tooltip: fullPath }],
           project,
-        };
-      });
+        });
+      }
       const picked = await pickClaudeHistoryItem(items);
       if (!items.includes(picked)) return null;
       selected = picked.project;
       const current = localWorkspacePathsForComparison();
       if (current.length && !current.some(folder => exporter.claudeProjectIdentity(folder) === exporter.claudeProjectIdentity(selected.cwd))) {
-        const action = await vscode.window.showWarningMessage(`Export ${formatSessionCount(selected.sessionCount)} recorded under ${show(selected.cwd)}? This differs from the current workspace folder.`, { modal: true }, "Export recorded sessions");
+        const action = await vscode.window.showWarningMessage(`Export ${formatSessionCount(selected.sessionCount)} recorded under ${picked.buttons[0].tooltip}? This differs from the current workspace folder.`, { modal: true }, "Export recorded sessions");
         if (action !== "Export recorded sessions") return null;
       }
     }

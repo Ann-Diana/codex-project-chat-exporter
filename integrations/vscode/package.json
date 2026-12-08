@@ -2,7 +2,7 @@
   "name": "codex-project-chat-exporter-vscode",
   "displayName": "Codex & Claude Code Chat Exporter",
   "description": "Export OpenAI Codex and Claude Code chat history locally to Markdown, HTML, Word (DOCX) and searchable PDF. Current project, previous projects or all sessions.",
-  "version": "0.2.37",
+  "version": "0.2.38",
   "publisher": "ann-diana",
   "license": "MIT",
   "pricing": "Free",

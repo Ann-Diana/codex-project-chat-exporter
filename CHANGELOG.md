@@ -6,6 +6,10 @@ The latest published release is `v0.4.0`, dated 2026-09-23.
 
 ## Unreleased
 
+### VS Code extension candidate 0.2.38
+
+- Verify the local target of Claude Code home and its parent links before listing or exporting sessions. Stop project selection with an explanation if the complete display would exceed its limits.
+
 ### VS Code extension candidate 0.2.37
 
 - Show the chat title for a single Claude Code session and the folder name and session count for a group. The full project path remains searchable and available from the info icon.
