@@ -139,7 +139,7 @@ No. The exporter does not require administrator rights. A downloaded ZIP can car
 Alternatively, after reviewing the code, unblock an existing extracted folder:
 
 ```powershell
-Get-ChildItem .\codex-project-chat-exporter -Recurse -File | Unblock-File
+Get-ChildItem .\codex-claude-code-chat-exporter -Recurse -File | Unblock-File
 ```
 
 ## PowerShell says `node` was not found. What now?
