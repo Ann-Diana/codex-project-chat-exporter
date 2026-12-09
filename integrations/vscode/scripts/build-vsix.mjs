@@ -16,7 +16,7 @@ const FIXED_ARCHIVE_DATE = new Date("2000-01-01T00:00:00.000Z");
 const RUNTIME_ROOT = "extension/vendor/codex-project-chat-exporter";
 const FORBIDDEN_NATIVE_EXTENSIONS = new Set([".dll", ".dylib", ".exe", ".node", ".so"]);
 const execFileAsync = promisify(execFile);
-const PACKAGED_README_REPOSITORY_URL = "https://github.com/Ann-Diana/codex-project-chat-exporter";
+const PACKAGED_README_REPOSITORY_URL = "https://github.com/Ann-Diana/codex-claude-code-chat-exporter";
 function packagedReadmeTransformations(sourceRef) {
   return [
     {
@@ -302,7 +302,7 @@ function bindRepositoryContentUrl(target, sourceRef) {
   let identity;
   try { identity = decodeURIComponent(url.pathname).split("/").slice(1, 3).map((part) => part.toLowerCase()); }
   catch { throw new Error(`Ambiguous VSIX README repository URL: ${target}`); }
-  if (identity[0] !== "ann-diana" || identity[1] !== "codex-project-chat-exporter") return target;
+  if (identity[0] !== "ann-diana" || identity[1] !== "codex-claude-code-chat-exporter") return target;
   const fail = () => { throw new Error(`Ambiguous or unsupported VSIX README repository URL: ${target}`); };
   if (!target.startsWith("https://") || url.protocol !== "https:" || url.hostname !== host || url.username || url.password || url.port
     || target !== target.trim() || target.includes("\\") || [...target].some((char) => char.charCodeAt(0) < 32)) fail();

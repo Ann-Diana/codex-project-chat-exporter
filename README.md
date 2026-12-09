@@ -6,10 +6,10 @@ Export your local Codex and Claude Code conversations to Markdown, HTML, editabl
 
 Keep a readable record of a project's decisions, review an earlier session or prepare a handoff. Choose the current workspace, a previous project or all local sessions. Exports run locally, with no telemetry or cloud conversion.
 
-[![Latest release](https://img.shields.io/github/v/release/Ann-Diana/codex-project-chat-exporter?style=flat-square&label=release)](https://github.com/Ann-Diana/codex-project-chat-exporter/releases/latest)
+[![Latest release](https://img.shields.io/github/v/release/Ann-Diana/codex-claude-code-chat-exporter?style=flat-square&label=release)](https://github.com/Ann-Diana/codex-claude-code-chat-exporter/releases/latest)
 [![CLI platforms](https://img.shields.io/badge/CLI-Windows%20%7C%20macOS%20%7C%20Linux-555?style=flat-square)](#choose-how-to-run)
-[![License](https://img.shields.io/github/license/Ann-Diana/codex-project-chat-exporter?style=flat-square)](LICENSE)
-[![Tests](https://img.shields.io/github/actions/workflow/status/Ann-Diana/codex-project-chat-exporter/test.yml?branch=main&style=flat-square&label=tests)](https://github.com/Ann-Diana/codex-project-chat-exporter/actions/workflows/test.yml)
+[![License](https://img.shields.io/github/license/Ann-Diana/codex-claude-code-chat-exporter?style=flat-square)](LICENSE)
+[![Tests](https://img.shields.io/github/actions/workflow/status/Ann-Diana/codex-claude-code-chat-exporter/test.yml?branch=main&style=flat-square&label=tests)](https://github.com/Ann-Diana/codex-claude-code-chat-exporter/actions/workflows/test.yml)
 
 <p>
   <img src="docs/assets/codex-project-chat-exporter-hero.png" alt="Chat export illustration with Word, PDF, Markdown, HTML, JSONL and assets" width="820">

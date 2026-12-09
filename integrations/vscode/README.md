@@ -8,8 +8,8 @@ Choose your current workspace, a previous project or all local sessions. Keep th
 
 [![VS Code](https://img.shields.io/badge/VS%20Code-1.101%2B-007ACC?style=flat-square)](#requirements)
 [![Manual test](https://img.shields.io/badge/manual%20test-Windows-0078D4?style=flat-square)](#tested-scope-and-limits)
-[![License](https://img.shields.io/github/license/Ann-Diana/codex-project-chat-exporter?style=flat-square)](LICENSE)
-[![Tests](https://img.shields.io/github/actions/workflow/status/Ann-Diana/codex-project-chat-exporter/test.yml?branch=main&style=flat-square&label=tests)](https://github.com/Ann-Diana/codex-project-chat-exporter/actions/workflows/test.yml)
+[![License](https://img.shields.io/github/license/Ann-Diana/codex-claude-code-chat-exporter?style=flat-square)](LICENSE)
+[![Tests](https://img.shields.io/github/actions/workflow/status/Ann-Diana/codex-claude-code-chat-exporter/test.yml?branch=main&style=flat-square&label=tests)](https://github.com/Ann-Diana/codex-claude-code-chat-exporter/actions/workflows/test.yml)
 
 <p>
   <img src="images/codex-project-chat-exporter-hero.png" alt="Chat export illustration with Word, PDF, Markdown, HTML, JSONL and assets" width="820">
@@ -33,7 +33,7 @@ Open Extensions in VS Code Desktop, search for `ann-diana.codex-project-chat-exp
 
 For manual installation of a version that is also available as a VSIX on GitHub Releases:
 
-1. Download that version's VSIX from a [published release](https://github.com/Ann-Diana/codex-project-chat-exporter/releases).
+1. Download that version's VSIX from a [published release](https://github.com/Ann-Diana/codex-claude-code-chat-exporter/releases).
 2. In VS Code Desktop, open Extensions with `Ctrl+Shift+X`.
 3. Select `…`, then **Install from VSIX…**.
 4. Choose the downloaded file and reload VS Code if prompted.
@@ -134,11 +134,11 @@ The extension does not import sessions, restore Codex UI state, export cloud-onl
 
 ## More information
 
-- [Project README](https://github.com/Ann-Diana/codex-project-chat-exporter#readme)
-- [FAQ](https://github.com/Ann-Diana/codex-project-chat-exporter/blob/main/FAQ.md)
-- [Support and bug reports: GitHub Issues](https://github.com/Ann-Diana/codex-project-chat-exporter/issues)
-- [Security policy](https://github.com/Ann-Diana/codex-project-chat-exporter/blob/main/SECURITY.md)
-- [Archive format v1](https://github.com/Ann-Diana/codex-project-chat-exporter/blob/main/docs/archive-format-v1.md)
+- [Project README](https://github.com/Ann-Diana/codex-claude-code-chat-exporter#readme)
+- [FAQ](https://github.com/Ann-Diana/codex-claude-code-chat-exporter/blob/main/FAQ.md)
+- [Support and bug reports: GitHub Issues](https://github.com/Ann-Diana/codex-claude-code-chat-exporter/issues)
+- [Security policy](https://github.com/Ann-Diana/codex-claude-code-chat-exporter/blob/main/SECURITY.md)
+- [Archive format v1](https://github.com/Ann-Diana/codex-claude-code-chat-exporter/blob/main/docs/archive-format-v1.md)
 - [Packaged VSIX test plan](PACKAGED_TEST_PLAN.md)
 
 ## License

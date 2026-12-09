@@ -17,15 +17,15 @@ const publicDocuments = [
   "integrations/vscode/README.md",
   "docs/recorded-project-selection.md",
 ];
-const SUPPORT_ISSUES_URL = "https://github.com/Ann-Diana/codex-project-chat-exporter/issues";
+const SUPPORT_ISSUES_URL = "https://github.com/Ann-Diana/codex-claude-code-chat-exporter/issues";
 const SUPPORT_ISSUES_LINK_PREFIX = "- [Support and bug reports: GitHub Issues](";
 const scopes = ["Current Workspace", "Project from Codex history…", "All Sessions"];
 const formatChoices = ["Standard formats only", "Add DOCX", "Add PDF", "Add DOCX and PDF"];
 const approvedBadges = [
   {
     alt: "Latest release",
-    image: "https://img.shields.io/github/v/release/Ann-Diana/codex-project-chat-exporter?style=flat-square&label=release",
-    target: "https://github.com/Ann-Diana/codex-project-chat-exporter/releases/latest",
+    image: "https://img.shields.io/github/v/release/Ann-Diana/codex-claude-code-chat-exporter?style=flat-square&label=release",
+    target: "https://github.com/Ann-Diana/codex-claude-code-chat-exporter/releases/latest",
   },
   {
     alt: "CLI platforms",
@@ -34,13 +34,13 @@ const approvedBadges = [
   },
   {
     alt: "License",
-    image: "https://img.shields.io/github/license/Ann-Diana/codex-project-chat-exporter?style=flat-square",
+    image: "https://img.shields.io/github/license/Ann-Diana/codex-claude-code-chat-exporter?style=flat-square",
     target: "LICENSE",
   },
   {
     alt: "Tests",
-    image: "https://img.shields.io/github/actions/workflow/status/Ann-Diana/codex-project-chat-exporter/test.yml?branch=main&style=flat-square&label=tests",
-    target: "https://github.com/Ann-Diana/codex-project-chat-exporter/actions/workflows/test.yml",
+    image: "https://img.shields.io/github/actions/workflow/status/Ann-Diana/codex-claude-code-chat-exporter/test.yml?branch=main&style=flat-square&label=tests",
+    target: "https://github.com/Ann-Diana/codex-claude-code-chat-exporter/actions/workflows/test.yml",
   },
 ];
 const approvedVsixBadges = [
@@ -56,13 +56,13 @@ const approvedVsixBadges = [
   },
   {
     alt: "License",
-    image: "https://img.shields.io/github/license/Ann-Diana/codex-project-chat-exporter?style=flat-square",
+    image: "https://img.shields.io/github/license/Ann-Diana/codex-claude-code-chat-exporter?style=flat-square",
     target: "LICENSE",
   },
   {
     alt: "Tests",
-    image: "https://img.shields.io/github/actions/workflow/status/Ann-Diana/codex-project-chat-exporter/test.yml?branch=main&style=flat-square&label=tests",
-    target: "https://github.com/Ann-Diana/codex-project-chat-exporter/actions/workflows/test.yml",
+    image: "https://img.shields.io/github/actions/workflow/status/Ann-Diana/codex-claude-code-chat-exporter/test.yml?branch=main&style=flat-square&label=tests",
+    target: "https://github.com/Ann-Diana/codex-claude-code-chat-exporter/actions/workflows/test.yml",
   },
 ];
 const publicImages = new Map([
@@ -465,7 +465,7 @@ test("root README uses only the four approved dynamic badges", async () => {
 
 test("GitHub URL validation uses an exact HTTPS hostname and fails closed", () => {
   const cases = [
-    ["https://github.com/Ann-Diana/codex-project-chat-exporter", true],
+    ["https://github.com/Ann-Diana/codex-claude-code-chat-exporter", true],
     ["https://github.com.evil.example/path", false],
     ["https://example.test/?next=github.com", false],
     ["http://github.com/path", false],
@@ -485,7 +485,7 @@ test("extension README support link rejects host, path, query and fragment looka
   assertSupportIssuesLink(readme);
   const expectedLink = `${SUPPORT_ISSUES_LINK_PREFIX}${SUPPORT_ISSUES_URL})`;
   for (const [kind, foreignUrl] of [
-    ["host", "https://github.com.evil.example/Ann-Diana/codex-project-chat-exporter/issues"],
+    ["host", "https://github.com.evil.example/Ann-Diana/codex-claude-code-chat-exporter/issues"],
     ["path", `https://evil.example/path/${SUPPORT_ISSUES_URL}`],
     ["query", `https://evil.example/?next=${SUPPORT_ISSUES_URL}`],
     ["fragment", `https://evil.example/#${SUPPORT_ISSUES_URL}`],

@@ -33,8 +33,8 @@ const ONE_PIXEL_PNG_SHA256 = "431ced6916a2a21a156e38701afe55bbd7f88969fbbfc56d7f
 const PACKAGED_PARENT_PROJECT = process.platform === "win32" ? "C:\\Synthetic\\parent" : "/synthetic/parent";
 const PACKAGED_CHILD_PROJECT = process.platform === "win32" ? "C:\\Synthetic\\link-check" : "/synthetic/link-check";
 const PACKAGED_MISSING_PROJECT = process.platform === "win32" ? "C:\\Synthetic\\renamed" : "/synthetic/renamed";
-const PACKAGED_README_REPOSITORY_URL = "https://github.com/Ann-Diana/codex-project-chat-exporter";
-const SUPPORT_ISSUES_URL = "https://github.com/Ann-Diana/codex-project-chat-exporter/issues";
+const PACKAGED_README_REPOSITORY_URL = "https://github.com/Ann-Diana/codex-claude-code-chat-exporter";
+const SUPPORT_ISSUES_URL = "https://github.com/Ann-Diana/codex-claude-code-chat-exporter/issues";
 const SUPPORT_ISSUES_LINK_PREFIX = "- [Support and bug reports: GitHub Issues](";
 const PACKAGED_README_TRANSFORMATIONS = [
   {
@@ -168,7 +168,7 @@ function pinnedReadmeLinks(readme) {
     if (!target || target.startsWith("#")) continue;
     const url = new URL(target);
     const parts = url.pathname.split("/").filter(Boolean);
-    if (url.hostname === "github.com" && parts[0] === "Ann-Diana" && parts[1] === "codex-project-chat-exporter"
+    if (url.hostname === "github.com" && parts[0] === "Ann-Diana" && parts[1] === "codex-claude-code-chat-exporter"
       && ["raw", "blob", "tree"].includes(parts[2])) {
       assert.equal(url.protocol, "https:");
       assert.equal(url.username, "");
@@ -251,7 +251,7 @@ test("source commit resolution rejects missing Git context and malformed SHA out
 
 test("packaged README GitHub URL validation uses an exact HTTPS hostname and fails closed", () => {
   const cases = [
-    ["https://github.com/Ann-Diana/codex-project-chat-exporter", true],
+    ["https://github.com/Ann-Diana/codex-claude-code-chat-exporter", true],
     ["https://github.com.evil.example/path", false],
     ["https://example.test/?next=github.com", false],
     ["http://github.com/path", false],
@@ -274,7 +274,7 @@ test("packaged README support link rejects host, path, query and fragment lookal
   assertSupportIssuesLink(packagedReadme);
   const expectedLink = `${SUPPORT_ISSUES_LINK_PREFIX}${SUPPORT_ISSUES_URL})`;
   for (const [kind, foreignUrl] of [
-    ["host", "https://github.com.evil.example/Ann-Diana/codex-project-chat-exporter/issues"],
+    ["host", "https://github.com.evil.example/Ann-Diana/codex-claude-code-chat-exporter/issues"],
     ["path", `https://evil.example/path/${SUPPORT_ISSUES_URL}`],
     ["query", `https://evil.example/?next=${SUPPORT_ISSUES_URL}`],
     ["fragment", `https://evil.example/#${SUPPORT_ISSUES_URL}`],
@@ -323,7 +323,7 @@ test("all repository content URL forms bind paths structurally while preserving 
     [`${base}/tree/main/docs`, `${base}/tree/${EXPECTED_SOURCE_REF}/docs`],
     [`${base}/tree/main/docs/`, `${base}/tree/${EXPECTED_SOURCE_REF}/docs/`],
     [`${base}/blob/${otherCommit}/README.md`, `${base}/blob/${EXPECTED_SOURCE_REF}/README.md`],
-    [`https://raw.githubusercontent.com/Ann-Diana/codex-project-chat-exporter/main/images/new.svg`, `https://raw.githubusercontent.com/Ann-Diana/codex-project-chat-exporter/${EXPECTED_SOURCE_REF}/images/new.svg`],
+    [`https://raw.githubusercontent.com/Ann-Diana/codex-claude-code-chat-exporter/main/images/new.svg`, `https://raw.githubusercontent.com/Ann-Diana/codex-claude-code-chat-exporter/${EXPECTED_SOURCE_REF}/images/new.svg`],
     [`${base}/blob/main/docs/a%20b%23%3F%25%2B%C3%A4.md?raw=1&name=a%2Bb+main&next=%2Fmain#section-main%20%C3%A4`, `${base}/blob/${EXPECTED_SOURCE_REF}/docs/a%20b%23%3F%25%2B%C3%A4.md?raw=1&name=a%2Bb+main&next=%2Fmain#section-main%20%C3%A4`],
     [`${base}/blob/main/docs/name(1).md?value=(main)#part(2)`, `${base}/blob/${EXPECTED_SOURCE_REF}/docs/name(1).md?value=(main)#part(2)`],
     [`${base}/blob/main/docs/ä.md?name=ä#ä`, `${base}/blob/${EXPECTED_SOURCE_REF}/docs/%C3%A4.md?name=%C3%A4#%C3%A4`],
@@ -345,13 +345,13 @@ test("external URLs and deliberately live services are unchanged even with main 
   const targets = [
     base, `${base}/`, ...["issues", "pull/13", "pulls", "actions/workflows/test.yml", "releases/tag/v0.4.0", "discussions", "security"].map((route) => `${base}/${route}?ref=main#main`),
     "https://marketplace.visualstudio.com/items?itemName=ann-diana.codex-project-chat-exporter-vscode",
-    "https://img.shields.io/github/actions/workflow/status/Ann-Diana/codex-project-chat-exporter/test.yml?branch=main",
+    "https://img.shields.io/github/actions/workflow/status/Ann-Diana/codex-claude-code-chat-exporter/test.yml?branch=main",
     `${base}/issues?next=${base}/blob/main/FAQ.md#main`,
     `https://example.test/?next=${base}/blob/main/FAQ.md#main`,
     `https://example.test/#${base}/blob/main/FAQ.md`,
-    "https://main.example.test/Ann-Diana/codex-project-chat-exporter/blob/main/FAQ.md",
-    "https://github.com.evil.example/Ann-Diana/codex-project-chat-exporter/blob/main/FAQ.md",
-    "https://github.com@evil.example/Ann-Diana/codex-project-chat-exporter/blob/main/FAQ.md",
+    "https://main.example.test/Ann-Diana/codex-claude-code-chat-exporter/blob/main/FAQ.md",
+    "https://github.com.evil.example/Ann-Diana/codex-claude-code-chat-exporter/blob/main/FAQ.md",
+    "https://github.com@evil.example/Ann-Diana/codex-claude-code-chat-exporter/blob/main/FAQ.md",
     "https://github.com/other/repository/blob/main/FAQ.md", "http://example.test/main?ref=main#main", "mailto:info@example.test", "#main",
   ];
   for (const target of targets) {
@@ -365,7 +365,7 @@ test("external URLs and deliberately live services are unchanged even with main 
 test("reference and quoted HTML destinations are bound without corrupting URL encoding", async () => {
   const readme = await fs.readFile(path.join(extensionRoot, "README.md"), "utf8");
   const url = `${PACKAGED_README_REPOSITORY_URL}/blob/main/docs/a%20b.md?x=1&y=%26#main`;
-  const expected = new URL(url); expected.pathname = `/Ann-Diana/codex-project-chat-exporter/blob/${EXPECTED_SOURCE_REF}/docs/a%20b.md`;
+  const expected = new URL(url); expected.pathname = `/Ann-Diana/codex-claude-code-chat-exporter/blob/${EXPECTED_SOURCE_REF}/docs/a%20b.md`;
   for (const [input, extract] of [
     [`[probe](<${url}> "title")`, (line) => markdownLinkTargets(line)[0]],
     [`[ref]: <${url}> "title"`, (line) => markdownLinkTargets(line)[0]],
@@ -381,7 +381,7 @@ test("reference and quoted HTML destinations are bound without corrupting URL en
   const entities = `<a href="${PACKAGED_README_REPOSITORY_URL}/blob/main/FAQ.md?q=&quot;A&quot;&amp;v=&#x2B;#main">`;
   const bound = transformPackagedReadme(`${readme}\n${entities}`, EXPECTED_SOURCE_REF).split("\n").at(-1);
   const parsed = new URL(xml2js(bound.slice(0, -1) + "/>", { compact: true }).a._attributes.href);
-  assert.equal(parsed.pathname, `/Ann-Diana/codex-project-chat-exporter/blob/${EXPECTED_SOURCE_REF}/FAQ.md`);
+  assert.equal(parsed.pathname, `/Ann-Diana/codex-claude-code-chat-exporter/blob/${EXPECTED_SOURCE_REF}/FAQ.md`);
   assert.equal(parsed.search, "?q=%22A%22&v=+"); assert.equal(parsed.hash, "#main");
   assert.throws(() => transformPackagedReadme(`${readme}\n<a href="${url}&unknown=&bogus;">`, EXPECTED_SOURCE_REF), /entity/);
 });
@@ -394,10 +394,10 @@ test("approved relative README files retain query, fragment and HTML entity sema
   const result = transformPackagedReadme(changed, EXPECTED_SOURCE_REF);
   const image = xml2js(result.slice(result.indexOf("<img"), result.indexOf(">", result.indexOf("<img"))) + "/>", { compact: true });
   const imageUrl = new URL(image.img._attributes.src);
-  assert.equal(imageUrl.pathname, `/Ann-Diana/codex-project-chat-exporter/raw/${EXPECTED_SOURCE_REF}/integrations/vscode/images/codex-project-chat-exporter-hero.png`);
+  assert.equal(imageUrl.pathname, `/Ann-Diana/codex-claude-code-chat-exporter/raw/${EXPECTED_SOURCE_REF}/integrations/vscode/images/codex-project-chat-exporter-hero.png`);
   assert.equal(imageUrl.search, "?x=1&y=%26"); assert.equal(imageUrl.hash, "#main");
   const license = markdownLinkTargets(result).map((target) => new URL(target, "https://anchor.invalid")).find((url) => url.searchParams.has("download"));
-  assert.equal(license.pathname, `/Ann-Diana/codex-project-chat-exporter/blob/${EXPECTED_SOURCE_REF}/integrations/vscode/LICENSE`);
+  assert.equal(license.pathname, `/Ann-Diana/codex-claude-code-chat-exporter/blob/${EXPECTED_SOURCE_REF}/integrations/vscode/LICENSE`);
   assert.equal(license.search, "?download=a%2Bb+main"); assert.equal(license.hash, "#license%20%C3%A4");
 });
 
@@ -407,12 +407,12 @@ test("unknown or ambiguous own-repository URLs fail closed instead of guessing r
   for (const target of [
     `${base}/unknown/main/FAQ.md`, `${base}/blob/feature/branch/FAQ.md`, `${base}/blob/v0.4.0/FAQ.md`, `${base}/blob?ref=main`, `${base}/blob/main`, `${base}/blob/main//FAQ.md`,
     `${base}/blob/main/../FAQ.md`, `${base}/blob/main/%2e%2e/FAQ.md`, `${base}/blob/main/docs%2fFAQ.md`, `${base}/blob/main/docs%5cFAQ.md`, `${base}/blob/main/%00FAQ.md`, `${base}/blob/main/%GG.md`,
-    "https://github.com/Ann-Diana%2fcodex-project-chat-exporter/blob/main/FAQ.md",
-    `${base}/blob/main\\FAQ.md`, "https://user:password@github.com/Ann-Diana/codex-project-chat-exporter/blob/main/FAQ.md",
-    "https://github.com:444/Ann-Diana/codex-project-chat-exporter/blob/main/FAQ.md", base.replace("https:", "http:") + "/blob/main/FAQ.md",
-    "https://github.com./Ann-Diana/codex-project-chat-exporter/blob/main/FAQ.md", "https://www.github.com/Ann-Diana/codex-project-chat-exporter/blob/main/FAQ.md",
-    "https:github.com/Ann-Diana/codex-project-chat-exporter/blob/main/FAQ.md",
-    "https://raw.githubusercontent.com/Ann-Diana/codex-project-chat-exporter/feature/branch/FAQ.md",
+    "https://github.com/Ann-Diana%2fcodex-claude-code-chat-exporter/blob/main/FAQ.md",
+    `${base}/blob/main\\FAQ.md`, "https://user:password@github.com/Ann-Diana/codex-claude-code-chat-exporter/blob/main/FAQ.md",
+    "https://github.com:444/Ann-Diana/codex-claude-code-chat-exporter/blob/main/FAQ.md", base.replace("https:", "http:") + "/blob/main/FAQ.md",
+    "https://github.com./Ann-Diana/codex-claude-code-chat-exporter/blob/main/FAQ.md", "https://www.github.com/Ann-Diana/codex-claude-code-chat-exporter/blob/main/FAQ.md",
+    "https:github.com/Ann-Diana/codex-claude-code-chat-exporter/blob/main/FAQ.md",
+    "https://raw.githubusercontent.com/Ann-Diana/codex-claude-code-chat-exporter/feature/branch/FAQ.md",
   ]) assert.throws(() => transformPackagedReadme(`${readme}\n[probe](${target})`, EXPECTED_SOURCE_REF), /VSIX README|URL encoding/, target);
   assert.throws(() => transformPackagedReadme(`${readme}\n<a href="${base}/blob/main/FAQ.md" href="${base}/blob/main/SECURITY.md">`, EXPECTED_SOURCE_REF), /Duplicate/);
   for (const suffix of [
@@ -446,7 +446,7 @@ test("R-01 parser semantics bind numeric, named and escaped Markdown targets exa
     semantic.replace("github.com", "github&#46;com"),
     semantic.replace("github.com", "git&#x68;ub.com"),
     semantic.replace("github.com", "github&period;com"),
-    semantic.replace("codex-project", "codex&#45;project").replace("main", "m&#97;in"),
+    semantic.replace("codex-claude", "codex&#45;claude").replace("main", "m&#97;in"),
     semantic.replace("https://", "https&colon;&sol;&sol;").replace("/FAQ.md", "&sol;FAQ.md"),
     semantic.replace("Ann-Diana", String.raw`Ann\-Diana`),
     semantic.replace("https:", String.raw`https\:`).replace("github.com", String.raw`github\.com`),
@@ -494,9 +494,9 @@ test("R-01 external and live spellings remain byte-exact without recursive decod
   for (const spelling of [
     "https://example&period;test/?q=&copy;#&#45;",
     "https://example.test/?q=&amp;amp;copy;#&amp;copy;",
-    "https://github&#46;com.evil.example/Ann-Diana/codex-project-chat-exporter/blob/main/FAQ.md",
-    "https://github.com&#64;evil.example/Ann-Diana/codex-project-chat-exporter/blob/main/FAQ.md",
-    "https://sub.github.com:444/Ann-Diana/codex-project-chat-exporter/blob/main/FAQ.md",
+    "https://github&#46;com.evil.example/Ann-Diana/codex-claude-code-chat-exporter/blob/main/FAQ.md",
+    "https://github.com&#64;evil.example/Ann-Diana/codex-claude-code-chat-exporter/blob/main/FAQ.md",
+    "https://sub.github.com:444/Ann-Diana/codex-claude-code-chat-exporter/blob/main/FAQ.md",
     `${base.replace("Ann-Diana", "Ann&hyphen;Diana")}/blob/main/FAQ.md`,
     `${base.replace("Ann-Diana", "Ann&#45;Diana")}/issues?q=&copy;`,
     "mailto:info&#64;example.test", "#&#x6D;ain",
@@ -516,7 +516,7 @@ test("R-01 malformed identities, ambiguous definitions and encoded active scheme
   const base = PACKAGED_README_REPOSITORY_URL;
   for (const spelling of [
     ...["Ann&amp;#45;Diana", "Ann&amp;amp;#45;Diana", "Ann&#45Diana", "Ann&bogus;Diana", "Ann&#xZZ;Diana", "Ann&#x110000;Diana"].map((owner) => `${base.replace("Ann-Diana", owner)}/blob/main/FAQ.md`),
-    "https://github&#46com/Ann-Diana/codex-project-chat-exporter/blob/main/FAQ.md",
+    "https://github&#46com/Ann-Diana/codex-claude-code-chat-exporter/blob/main/FAQ.md",
     `${base.replace("github.com", "user&#64;github.com")}/blob/main/FAQ.md`,
     `${base.replace("github.com", "github.com&#58;444")}/blob/main/FAQ.md`,
     `${base.replace("github.com", "www&#46;github.com")}/blob/main/FAQ.md`,
@@ -583,6 +583,7 @@ test("R-01 unambiguous and percent-encoded autolinks retain structural URL class
     `${base}/blob/main/FAQ.md`, `${base}/blob/main/a%20b.md?q=%26amp%3Bcopy%3B#%5Cmain`,
     `${base.replace("github.com", "%67ithub.com")}/blob/main/FAQ.md?q=%2526copy%253B`,
     `${base.replace("Ann-Diana", "Ann%2DDiana")}/blob/main/FAQ.md?x=main#main`,
+    "https://github.com/Ann-Diana/codex%2Dclaude%2Dcode%2Dchat%2Dexporter/blob/main/FAQ.md",
   ]) {
     const output = transformPackagedReadme(`${readme}\n\n<${target}>`, EXPECTED_SOURCE_REF);
     const actual = new URL(markdownLinkTargets(output).at(-1)), original = new URL(target);
@@ -592,9 +593,9 @@ test("R-01 unambiguous and percent-encoded autolinks retain structural URL class
   }
   for (const target of [
     "https://example.test/?q=%26copy%3B#%5C", "https://example.test/?q=%2526copy%253B",
-    "https://github.com.evil.example/Ann-Diana/codex-project-chat-exporter/blob/main/FAQ.md",
-    "https://github.com%40evil.example@other.example/Ann-Diana/codex-project-chat-exporter/blob/main/FAQ.md",
-    "https://sub.github.com:444/Ann-Diana/codex-project-chat-exporter/blob/main/FAQ.md",
+    "https://github.com.evil.example/Ann-Diana/codex-claude-code-chat-exporter/blob/main/FAQ.md",
+    "https://github.com%40evil.example@other.example/Ann-Diana/codex-claude-code-chat-exporter/blob/main/FAQ.md",
+    "https://sub.github.com:444/Ann-Diana/codex-claude-code-chat-exporter/blob/main/FAQ.md",
     `${base}/issues?q=%26copy%3B`, "https://marketplace.visualstudio.com/items?itemName=ann-diana.codex-project-chat-exporter-vscode",
   ]) {
     const snippet = `<${target}>`;
